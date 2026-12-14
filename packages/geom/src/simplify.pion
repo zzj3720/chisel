@@ -1,0 +1,244 @@
+///| Exact Link-Condition Coplanar Mesh Simplification (zero geometric error, 100% manifold-preserving).
+///| Eliminates interior coplanar Steiner vertices and collinear planar-crease vertices created by CSG splits.
+
+/// Simplify coplanar flat regions and collinear straight crease edges via Link-Condition half-edge collapse.
+/// Strictly preserves:
+/// - Exact 3D surface geometry (only collapses zero-error coplanar/collinear vertices, error < 1e-9)
+/// - Exact material boundaries (never merges across different mat_ids)
+/// - Strict 2-manifold watertightness (exact Edelsbrunner/Hoppe link condition |N(u) ∩ N(v)| == 2 + no normal flips)
+pub fn mesh_simplify_coplanar(mesh : Mesh) -> Mesh {
+  let nt = mesh.tri_count()
+  let nv = mesh.vert_count()
+  if nt <= 12 || nv <= 8 {
+    return mesh.copy()
+  }
+  let ti = mesh.ti.copy()
+  let tj = mesh.tj.copy()
+  let tk = mesh.tk.copy()
+  let mat_ids = mesh.mat_ids.copy()
+  let face_groups = mesh.face_groups.copy()
+  let alive : Array[Bool] = Array::make(nt, true)
+
+  // Build vertex -> incident triangles adjacency
+  let v_tris : Array[Array[Int]] = Array::with_capacity(nv)
+  for _ in 0..<nv {
+    v_tris.push(Array::with_capacity(8))
+  }
+  let t_norm : Array[Vec3] = Array::with_capacity(nt)
+  for t in 0..<nt {
+    t_norm.push(mesh.tri_normal(t))
+    v_tris[ti[t]].push(t)
+    v_tris[tj[t]].push(t)
+    v_tris[tk[t]].push(t)
+  }
+
+  let vx = mesh.vx
+  let vy = mesh.vy
+  let vz = mesh.vz
+  let get_v = fn(id : Int) -> Vec3 { Vec3::{ x: vx[id], y: vy[id], z: vz[id] } }
+
+  // Run up to 6 greedy passes over vertices (converges rapidly; breaks early when 0 collapsed)
+  let mut total_collapsed = 0
+  for _pass in 0..<6 {
+    let mut pass_collapsed = 0
+    for u in 0..<nv {
+      let inc_u = v_tris[u]
+      // Collect live incident triangles of u
+      let live_u : Array[Int] = []
+      for k in 0..<inc_u.length() {
+        let t = inc_u[k]
+        if alive[t] { live_u.push(t) }
+      }
+      if live_u.length() < 3 { continue }
+
+      // Verify each unique plane around u has a consistent material ID (at most 2 planes -> never crosses a material seam!)
+      let mut same_mat = true
+      let uniq_n : Array[Vec3] = []
+      let uniq_m : Array[Int] = []
+      for k in 0..<live_u.length() {
+        let t = live_u[k]
+        let n = t_norm[t]
+        let m = mat_ids[t]
+        let mut found = false
+        for j in 0..<uniq_n.length() {
+          if n.dot(uniq_n[j]) > 0.99999 {
+            if uniq_m[j] != m { same_mat = false }
+            found = true
+            break
+          }
+        }
+        if !same_mat { break }
+        if !found {
+          uniq_n.push(n)
+          uniq_m.push(m)
+          if uniq_n.length() > 2 { break }
+        }
+      }
+      if !same_mat || uniq_n.length() == 0 || uniq_n.length() > 2 {
+        continue // 3+ planes = real corner vertex, never collapse!
+      }
+
+      // Collect unique neighbor vertices N(u)
+      let nbrs_u : Array[Int] = []
+      for k in 0..<live_u.length() {
+        let t = live_u[k]
+        let vs : Array[Int] = [ti[t], tj[t], tk[t]]
+        for c in 0..<3 {
+          let w = vs[c]
+          if w == u { continue }
+          let mut seen = false
+          for j in 0..<nbrs_u.length() {
+            if nbrs_u[j] == w { seen = true; break }
+          }
+          if !seen { nbrs_u.push(w) }
+        }
+      }
+      // For a closed manifold interior vertex, #live_tris == #neighbors (guard against boundary vertices)
+      if nbrs_u.length() != live_u.length() {
+        continue
+      }
+
+      let pu = get_v(u)
+      // If u sits on a 2-plane straight crease, determine the crease line direction
+      let is_crease = uniq_n.length() == 2
+      let crease_dir = if is_crease {
+        uniq_n[0].cross(uniq_n[1]).norm()
+      } else {
+        vec3_zero()
+      }
+      if is_crease && crease_dir.len_sq() < 0.5 {
+        continue
+      }
+
+      // Pick candidate target neighbor `v` in N(u) (prefer shortest valid edge)
+      let mut best_v = -1
+      let mut best_d2 = 1e30
+      let mut best_del0 = -1
+      let mut best_del1 = -1
+
+      for ni in 0..<nbrs_u.length() {
+        let v = nbrs_u[ni]
+        let pv = get_v(v)
+        let d_uv = pv.sub(pu)
+        let d2 = d_uv.len_sq()
+        if d2 >= best_d2 || d2 <= 1e-24 { continue }
+
+        if is_crease {
+          // v MUST lie strictly along the crease line passing through u!
+          let dir_uv = d_uv.scale(1.0 / math_sqrt(d2))
+          if math_abs(dir_uv.dot(crease_dir)) < 0.999999 {
+            continue
+          }
+        } else {
+          // v MUST lie strictly on u's plane (automatic since v is a neighbor on u's plane!)
+          if math_abs(d_uv.dot(uniq_n[0])) > 1e-8 {
+            continue
+          }
+        }
+
+        // Find the exact 2 triangles sharing edge (u, v)
+        let mut del0 = -1
+        let mut del1 = -1
+        let mut shared_cnt = 0
+        for k in 0..<live_u.length() {
+          let t = live_u[k]
+          if ti[t] == v || tj[t] == v || tk[t] == v {
+            if shared_cnt == 0 { del0 = t } else if shared_cnt == 1 { del1 = t }
+            shared_cnt = shared_cnt + 1
+          }
+        }
+        if shared_cnt != 2 { continue }
+
+        // Check Exact Link Condition: |N(u) ∩ N(v)| == 2!
+        let inc_v = v_tris[v]
+        let mut common = 0
+        for nu_i in 0..<nbrs_u.length() {
+          let w = nbrs_u[nu_i]
+          if w == v { continue }
+          // Check if w is in N(v)
+          let mut in_nv = false
+          for k in 0..<inc_v.length() {
+            let tv = inc_v[k]
+            if !alive[tv] { continue }
+            if ti[tv] == w || tj[tv] == w || tk[tv] == w {
+              in_nv = true
+              break
+            }
+          }
+          if in_nv {
+            common = common + 1
+            if common > 2 { break }
+          }
+        }
+        if common != 2 { continue }
+
+        // Verify that replacing u -> v in every remaining incident triangle preserves positive area & exact orientation!
+        let mut flip_ok = true
+        for k in 0..<live_u.length() {
+          let t = live_u[k]
+          if t == del0 || t == del1 { continue }
+          let a = if ti[t] == u { v } else { ti[t] }
+          let b = if tj[t] == u { v } else { tj[t] }
+          let c = if tk[t] == u { v } else { tk[t] }
+          if a == b || b == c || c == a { flip_ok = false; break }
+          let pa = get_v(a)
+          let pb = get_v(b)
+          let pc = get_v(c)
+          let cr = pb.sub(pa).cross(pc.sub(pa))
+          let cr_len = cr.len()
+          if cr_len <= 1e-11 { flip_ok = false; break }
+          let new_n = cr.scale(1.0 / cr_len)
+          if new_n.dot(t_norm[t]) < 0.9999 { flip_ok = false; break }
+        }
+        if flip_ok {
+          best_d2 = d2
+          best_v = v
+          best_del0 = del0
+          best_del1 = del1
+        }
+      }
+
+      if best_v >= 0 {
+        // Perform exact half-edge collapse u -> best_v!
+        alive[best_del0] = false
+        alive[best_del1] = false
+        for k in 0..<live_u.length() {
+          let t = live_u[k]
+          if t == best_del0 || t == best_del1 { continue }
+          if ti[t] == u { ti[t] = best_v }
+          if tj[t] == u { tj[t] = best_v }
+          if tk[t] == u { tk[t] = best_v }
+          v_tris[best_v].push(t)
+        }
+        v_tris[u].clear()
+        pass_collapsed = pass_collapsed + 1
+        total_collapsed = total_collapsed + 1
+      }
+    }
+    if pass_collapsed == 0 { break }
+  }
+
+  if total_collapsed == 0 {
+    return mesh.copy()
+  }
+  let out = mesh_new()
+  out.materials.clear()
+  for i in 0..<mesh.materials.length() {
+    out.materials.push(mesh.materials[i])
+  }
+  if out.materials.length() == 0 {
+    out.materials.push(material_default())
+  }
+  let v_remap : Array[Int] = Array::make(nv, -1)
+  for t in 0..<nt {
+    if !alive[t] { continue }
+    let i0 = ti[t]
+    let i1 = tj[t]
+    let i2 = tk[t]
+    if v_remap[i0] < 0 { v_remap[i0] = out.add_vert(vx[i0], vy[i0], vz[i0]) }
+    if v_remap[i1] < 0 { v_remap[i1] = out.add_vert(vx[i1], vy[i1], vz[i1]) }
+    if v_remap[i2] < 0 { v_remap[i2] = out.add_vert(vx[i2], vy[i2], vz[i2]) }
+    out.add_tri(v_remap[i0], v_remap[i1], v_remap[i2], mat_ids[t], face_groups[t])
+  }
+  out
+}

@@ -349,3 +349,32 @@ test "ported(sculta): batch 20-hole plate and agent L-bracket (26 holes + pocket
   let st2 = s2.build_scene().parts[0].mesh.audit_topology()
   debug_assert(st2.is_watertight, "bracket_agent watertight")
 }
+
+// Ported quality & efficiency check: Link-Condition coplanar simplification + cell-sliced batch CSG
+test "ported(sculta): coplanar simplification hits optimal triangle counts with exact volume" {
+  // 1. flange_plate: 32-seg bore + 4x 24-seg bolts -> theoretical minimum 544 tris!
+  let s1 = session_new()
+  let _ = match s1.eval(
+    #|p = box(4.0, 2.0, 0.4)
+    #|  | mat("steel", color=(0.58, 0.66, 0.74), metallic=0.88, roughness=0.26)
+    #|  | cut(cyl(0.5, 1.0, segs=32))
+    #|  | cut(cyl(0.25, 1.0, segs=24), at=[(-1.4,-0.5,0), (-1.4,0.5,0), (1.4,-0.5,0), (1.4,0.5,0)])
+  , true) { Ok(r) => r, Err(e) => panic("flange_plate: " + e) }
+  let m1 = s1.build_scene().parts[0].mesh
+  let st1 = m1.audit_topology()
+  debug_assert(st1.is_watertight && st1.genus == 5, "flange_plate watertight g=5")
+  debug_assert(st1.tri_count == 544, "flange_plate exact optimal 544 tris")
+  debug_assert(m1.materials.length() == 1, "cut with default tool inherits target material")
+
+  // 2. 5x5 = 25-hole grid plate (triggers gap-plane cell slicing + final coplanar simplification)
+  let s2 = session_new()
+  let _ = match s2.eval(
+    #|p = box(10, 10, 0.5)
+    #|  | cut(cyl(0.2, 1.0, segs=16), at=[(-4.0 + 2.0*(i%5), -4.0 + 2.0*floor(i/5), 0) for i in range(25)])
+  , true) { Ok(r) => r, Err(e) => panic("grid25: " + e) }
+  let m2 = s2.build_scene().parts[0].mesh
+  let st2 = m2.audit_topology()
+  debug_assert(st2.is_watertight && st2.genus == 25, "25-hole grid watertight g=25")
+  // 25x16-seg holes optimal lower bound is 1712 tris; verify simplification keeps overhead minimal (< 15%)
+  debug_assert(st2.tri_count <= 1960, "25-hole grid simplified near optimal 1712 tris (got " + st2.tri_count.to_string() + ")")
+}

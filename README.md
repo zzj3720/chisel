@@ -1,24 +1,25 @@
 # Chisel
 
-**A ~1.0 MB pure-Pion, zero-dependency, Agent-First 3D hard-surface modeling engine — CLI, MCP Server, and embeddable Pion geometry kernel for [Caliber](https://github.com/zzj3720/caliber).**
+**A ~1.4 MB pure-Pion, zero-dependency, Agent-First 3D hard-surface modeling engine — CLI, MCP Server, and embeddable Pion geometry kernel for [Caliber](https://github.com/zzj3720/caliber).**
 
-Chisel replaces brittle headless Blender (`bpy`) scripting for hard-surface game props, mechanical assemblies, and level blockouts with a single native Pion binary (~1.0 MB, ~8.5 MB peak RSS, zero GPU required for previews):
+Chisel replaces brittle headless Blender (`bpy`) scripting for hard-surface game props, mechanical assemblies, and level blockouts with a single native Pion binary (`1.40 MB`, `3.98 MB` peak RSS, zero GPU required for previews):
 
 - **Pure Pion, Zero External C/Rust Dependencies**: Double-precision SoA polyhedral mesh kernel, BVH acceleration, exact manifold CSG booleans, polyhedral bevel/fillet, constant-thickness shell, 2D concave extrude & lathe revolve, crease-aware normal splitting & box UV generation, glTF 2.0 `.glb` / `.obj` / `.stl` / Jolt collider export, and pure-CPU 4-view studio PNG renderer with RFC 1951 LZ77 Deflate compression.
 - **Built for AI Agents (`Chisel-Pipe` DSL + MCP)**: Compact declarative pipe syntax (`box(4, 2, 0.4) | bevel(vertical, 0.25, segs=3) | cut(cyl(0.5, 1))`), semantic edge/face selectors, transactional rollback on non-watertight booleans, checkpoints/undo, and a 4-tool stdio MCP server (`eval`, `inspect`, `tx`, `export`).
 - **Built for Caliber**: Exports standard right-handed Y-up glTF 2.0 `.glb` preserving named multi-part node hierarchies, explicit local pivots, PBR metallic-roughness + emissive factors, crease-aware normals, and AABB + 3D convex hull collider JSON — and its `packages/geom`, `packages/inspect`, `packages/export`, and `packages/preview` libraries can be imported directly from any Pion `pion.toml`.
 
-## Measured Performance (Apple M2 Max, arm64)
+## Measured Performance vs Sculta & Headless Blender (Apple M2 Max, arm64)
 
-Benchmark: 3-segment filleted 5-hole steel flange (`chisel bench`, strict manifold mode):
+Full reproducible benchmark in [`bench/RESULTS.md`](bench/RESULTS.md) (`python3 bench/compare_vs_sculta.py --reps 5`):
 
-| Metric | Value |
-| --- | ---: |
-| Single-binary native size | **~1.0 MB** (stripped ~950 KB) |
-| Peak memory RSS | **8.5 MB** |
-| Cold eval + 5-hole strict CSG + topology audit + GLB export | **~22 ms** |
-| 800×600 4-view CPU studio PNG (SSAO-lite + outlines + Deflate) | **~21 ms** (~32 KB PNG) |
-| End-to-end wall clock (launch → CSG → audit → GLB → quad PNG) | **~43 ms** |
+| Metric (`flange_plate` + GLB export) | **Chisel (Pure Pion)** | Sculta (Rust v0.4.6) | Headless Blender |
+| --- | ---: | ---: | ---: |
+| Binary / install size | **1.40 MB** | 3.26 MB | ~950 MB |
+| Peak memory RSS | **3.98 MB** | 5.44 MB | 247.4 MB |
+| Cold wall-clock (`flange_plate` + GLB) | **15.1 ms** | 7.2 ms | 781.4 ms |
+| Output triangle count (`flange_plate`) | **544** | 544 | — |
+| 512×512 4-view CPU PNG (`flange_plate`) | **21.0 ms** (`17.4 KB`) | 8.8 ms (`31.1 KB`) | — |
+| 100-hole stress plate (`plate100_batch`, `g=100`) | **227.2 ms** (`PASS`) | 88.0 ms (`PASS`) | — |
 
 ## Architecture
 
@@ -36,7 +37,7 @@ cmd/
 ## Quick Start
 
 ```sh
-# Type-check & run all 18 workspace tests (requires Pion toolchain, default ~/pionws/pion-14a5a63)
+# Type-check & run all 32 workspace tests (18 core + 14 Sculta-ported suites)
 ./scripts/pion.sh check .
 ./scripts/pion.sh test --json .
 

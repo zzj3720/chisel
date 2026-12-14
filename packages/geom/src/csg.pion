@@ -736,13 +736,31 @@ fn split_triangle_pslg(
   if raw_segs.length() == 3 && g_ids.length() == 3 {
     return [(v0, v1, v2)]
   }
-  // Step 1: Compute all pairwise segment-segment intersections -> add new vertices
+  // Step 1: Compute all pairwise segment-segment intersections (AABB-filtered!) -> add new vertices
   let n_raw = raw_segs.length()
+  let s_minx : Array[Double] = Array::with_capacity(n_raw)
+  let s_maxx : Array[Double] = Array::with_capacity(n_raw)
+  let s_miny : Array[Double] = Array::with_capacity(n_raw)
+  let s_maxy : Array[Double] = Array::with_capacity(n_raw)
+  for i in 0..<n_raw {
+    let (ai, aj) = raw_segs[i]
+    let p0_ = pts2d[ai]
+    let p1_ = pts2d[aj]
+    s_minx.push(min_d(p0_.x, p1_.x) - 1e-7)
+    s_maxx.push(max_d(p0_.x, p1_.x) + 1e-7)
+    s_miny.push(min_d(p0_.y, p1_.y) - 1e-7)
+    s_maxy.push(max_d(p0_.y, p1_.y) + 1e-7)
+  }
   for i in 0..<n_raw {
     let (ai, aj) = raw_segs[i]
     let pa0 = pts2d[ai]
     let pa1 = pts2d[aj]
+    let ax0 = s_minx[i]; let ax1 = s_maxx[i]
+    let ay0 = s_miny[i]; let ay1 = s_maxy[i]
     for j in (i + 1)..<n_raw {
+      if s_maxx[j] < ax0 || s_minx[j] > ax1 || s_maxy[j] < ay0 || s_miny[j] > ay1 {
+        continue
+      }
       let (bi, bj) = raw_segs[j]
       if ai == bi || ai == bj || aj == bi || aj == bj {
         continue
@@ -805,12 +823,17 @@ fn split_triangle_pslg(
     let l2 = d.len_sq()
     if l2 < 1e-18 { continue }
     let l = math_sqrt(l2)
-    // Collect vertices lying on segment (u, v) with parameter t in [0, 1]
+    // Collect vertices lying on segment (u, v) with AABB pre-filter
+    let bx0 = min_d(pu.x, pv.x) - 1e-5
+    let bx1 = max_d(pu.x, pv.x) + 1e-5
+    let by0 = min_d(pu.y, pv.y) - 1e-5
+    let by1 = max_d(pu.y, pv.y) + 1e-5
     let on_v : Array[Int] = [u, v]
     let on_t : Array[Double] = [0.0, 1.0]
     for vi in 0..<nv {
       if vi == u || vi == v { continue }
       let q = pts2d[vi]
+      if q.x < bx0 || q.x > bx1 || q.y < by0 || q.y > by1 { continue }
       let dist = math_abs(d.cross(q.sub(pu))) / l
       if dist <= 1e-6 {
         let t = q.sub(pu).dot(d) / l2
@@ -1088,6 +1111,48 @@ struct SplitMesh {
   face_groups : Array[Int]
 }
 
+fn tris_have_vert(tris : Array[(Int, Int, Int)], vid : Int) -> Bool {
+  for k in 0..<tris.length() {
+    let (a, b, c) = tris[k]
+    if a == vid || b == vid || c == vid { return true }
+  }
+  false
+}
+
+fn needs_edge_resplit(
+  edge_splits : Map[(Int, Int), Array[Int]],
+  v0 : Int,
+  v1 : Int,
+  v2 : Int,
+  existing : Option[Array[(Int, Int, Int)]],
+) -> Bool {
+  let e0 = if v0 < v1 { (v0, v1) } else { (v1, v0) }
+  let e1 = if v1 < v2 { (v1, v2) } else { (v2, v1) }
+  let e2 = if v2 < v0 { (v2, v0) } else { (v0, v2) }
+  let es : Array[(Int, Int)] = [e0, e1, e2]
+  match existing {
+    None => {
+      for k in 0..<3 {
+        if edge_splits.get(es[k]).is_some() { return true }
+      }
+      false
+    }
+    Some(tris) => {
+      for k in 0..<3 {
+        match edge_splits.get(es[k]) {
+          Some(arr) => {
+            for j in 0..<arr.length() {
+              if !tris_have_vert(tris, arr[j]) { return true }
+            }
+          }
+          None => ()
+        }
+      }
+      false
+    }
+  }
+}
+
 fn split_mesh_with_segs(
   vp : VertPool,
   mesh : Mesh,
@@ -1110,7 +1175,7 @@ fn split_mesh_with_segs(
       _ => pass1_tris.push(None)
     }
   }
-  // Pass 2: re-split any triangle (split or unsplit) whose boundary edge gained new split points!
+  // Pass 2: re-split ONLY triangles whose boundary edges gained a split point NOT already in pass1_tris!
   let out_i : Array[Int] = Array::with_capacity(nt * 2)
   let out_j : Array[Int] = Array::with_capacity(nt * 2)
   let out_k : Array[Int] = Array::with_capacity(nt * 2)
@@ -1122,14 +1187,7 @@ fn split_mesh_with_segs(
     let v2 = v_map[mesh.tk[t]]
     let mid = mesh.mat_ids[t]
     let grp = mesh.face_groups[t]
-    let e0 = if v0 < v1 { (v0, v1) } else { (v1, v0) }
-    let e1 = if v1 < v2 { (v1, v2) } else { (v2, v1) }
-    let e2 = if v2 < v0 { (v2, v0) } else { (v0, v2) }
-    let has_edge_split =
-      edge_splits.get(e0).is_some() ||
-      edge_splits.get(e1).is_some() ||
-      edge_splits.get(e2).is_some()
-    let sub = if has_edge_split {
+    let sub = if needs_edge_resplit(edge_splits, v0, v1, v2, pass1_tris[t]) {
       let segs = segs_map.get(t).unwrap_or([])
       split_triangle_pslg(vp, v0, v1, v2, segs, edge_splits)
     } else {
@@ -1150,7 +1208,7 @@ fn split_mesh_with_segs(
   SplitMesh::{ ti: out_i, tj: out_j, tk: out_k, mat_ids: out_m, face_groups: out_g }
 }
 
-/// Classification of a candidate triangle relative to the other solid.
+/// Classification of a candidate triangle relative to the other solid using a slab or full BVH.
 /// 0 = OUTSIDE, 1 = INSIDE, 2 = COPLANAR_SAME, 3 = COPLANAR_OPP
 fn classify_tri_against_mesh(
   vp : VertPool,
@@ -1159,6 +1217,7 @@ fn classify_tri_against_mesh(
   c : Int,
   other : Mesh,
   other_bvh : Bvh,
+  use_xray : Bool,
 ) -> Int {
   let pa = vp_get(vp, a)
   let pb = vp_get(vp, b)
@@ -1201,74 +1260,122 @@ fn classify_tri_against_mesh(
     }
   }
   // Fast O(log N) BVH ray-parity with exact solid-angle fallback
-  if bvh_point_inside(other, other_bvh, cent) { 1 } else { 0 }
+  let inside = if use_xray {
+    bvh_point_inside_xray(other, other_bvh, cent)
+  } else {
+    bvh_point_inside(other, other_bvh, cent)
+  }
+  if inside { 1 } else { 0 }
 }
 
-fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> Mesh {
-  let bvh_a = bvh_build(a)
+/// Fast local-patch CSG execution:
+/// - Never builds full BVH on A (uses O(|A|) AABB scan + +X ray-slab mini-BVH!)
+/// - Never re-welds or re-classifies untouched triangles of A (O(|patch|) splice!)
+/// - Returns (result_mesh, patch_watertight_ok) so callers skip redundant full-mesh topology audits!
+fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> (Mesh, Bool) {
+  let b_root = b.bounds().pad(1e-5)
+  let a_root = a.bounds().pad(1e-5)
   let bvh_b = bvh_build(b)
-  let pairs = bvh_overlap_pairs(bvh_a, bvh_b, 1e-6)
-  // Fast disjoint paths
+  // Fast disjoint check
+  if !a_root.overlaps(b_root, 0.0) {
+    let res = match op {
+      Union => a.merge(b)
+      Intersect => mesh_new()
+      Cut => a.copy()
+    }
+    return (res, true)
+  }
+  let nta = a.tri_count()
+  let nva = a.vert_count()
+  // Fast O(|A|) scan to find ONLY triangles of A overlapping b_root!
+  let cand_a : Array[Int] = Array::with_capacity(32)
+  let pairs : Array[(Int, Int)] = Array::with_capacity(64)
+  let b_hits : Array[Int] = Array::with_capacity(16)
+  for t in 0..<nta {
+    let i0 = a.ti[t]; let i1 = a.tj[t]; let i2 = a.tk[t]
+    let x0 = a.vx[i0]; let x1 = a.vx[i1]; let x2 = a.vx[i2]
+    let ax_min = min_d(x0, min_d(x1, x2))
+    if ax_min > b_root.max_x { continue }
+    let ax_max = max_d(x0, max_d(x1, x2))
+    if ax_max < b_root.min_x { continue }
+    let y0 = a.vy[i0]; let y1 = a.vy[i1]; let y2 = a.vy[i2]
+    let ay_min = min_d(y0, min_d(y1, y2))
+    if ay_min > b_root.max_y { continue }
+    let ay_max = max_d(y0, max_d(y1, y2))
+    if ay_max < b_root.min_y { continue }
+    let z0 = a.vz[i0]; let z1 = a.vz[i1]; let z2 = a.vz[i2]
+    let az_min = min_d(z0, min_d(z1, z2))
+    if az_min > b_root.max_z { continue }
+    let az_max = max_d(z0, max_d(z1, z2))
+    if az_max < b_root.min_z { continue }
+    cand_a.push(t)
+    b_hits.clear()
+    let tbox = Aabb::{ min_x: ax_min, min_y: ay_min, min_z: az_min, max_x: ax_max, max_y: ay_max, max_z: az_max }
+    bvh_b.query_aabb(tbox, 1e-6, b_hits)
+    for k in 0..<b_hits.length() {
+      pairs.push((t, b_hits[k]))
+    }
+  }
+  let slab_a = bvh_build_xray_slab(a, b_root)
+  // Disjoint triangle pairs path (nested or non-touching within AABB)
   if pairs.length() == 0 {
-    let a_in_b = if a.tri_count() > 0 {
-      bvh_point_inside(b, bvh_b, a.tri_centroid(0))
-    } else {
-      false
-    }
-    let b_in_a = if b.tri_count() > 0 {
-      bvh_point_inside(a, bvh_a, b.tri_centroid(0))
-    } else {
-      false
-    }
-    return match op {
+    let a_in_b = if nta > 0 { bvh_point_inside(b, bvh_b, a.tri_centroid(0)) } else { false }
+    let b_in_a = if b.tri_count() > 0 { bvh_point_inside_xray(a, slab_a, b.tri_centroid(0)) } else { false }
+    let res = match op {
       Union => if a_in_b { b.copy() } else if b_in_a { a.copy() } else { a.merge(b) }
       Intersect => if a_in_b { a.copy() } else if b_in_a { b.copy() } else { mesh_new() }
       Cut => if a_in_b { mesh_new() } else if b_in_a { a.merge(b.flip_winding()) } else { a.copy() }
     }
+    return (res, true)
   }
-  // Localize active triangles of A (overlapping B's root AABB + their 1-ring edge neighbors)
-  // so untouched 95%+ of A skips VertPool, splitting, and ray-classification!
-  let nta = a.tri_count()
-  let nva = a.vert_count()
-  let b_root = bvh_b.boxes[0]
+  // Mark active triangles of A: cand_a + their 1-ring edge-sharing neighbors (O(|A|) bool filter -> near-zero hash lookups!)
   let a_touched : Array[Bool] = Array::make(nta, false)
-  let active_a_verts : Array[Bool] = Array::make(nva, false)
-  let mut touched_cnt = 0
-  for p in 0..<pairs.length() {
-    let ta = pairs[p].0
-    if !a_touched[ta] {
-      a_touched[ta] = true
-      touched_cnt = touched_cnt + 1
-      active_a_verts[a.ti[ta]] = true
-      active_a_verts[a.tj[ta]] = true
-      active_a_verts[a.tk[ta]] = true
-    }
+  let cand_v : Array[Bool] = Array::make(nva, false)
+  let cand_edges : Map[(Int, Int), Bool] = Map::with_capacity(cand_a.length() * 3)
+  for k in 0..<cand_a.length() {
+    let t = cand_a[k]
+    a_touched[t] = true
+    let i0 = a.ti[t]; let i1 = a.tj[t]; let i2 = a.tk[t]
+    cand_v[i0] = true; cand_v[i1] = true; cand_v[i2] = true
+    cand_edges.set(if i0 < i1 { (i0, i1) } else { (i1, i0) }, true)
+    cand_edges.set(if i1 < i2 { (i1, i2) } else { (i2, i1) }, true)
+    cand_edges.set(if i2 < i0 { (i2, i0) } else { (i0, i2) }, true)
   }
-  // Also include any A triangle inside B's root AABB OR sharing an edge with a touched triangle
+  let active_a : Array[Int] = cand_a.copy()
   for t in 0..<nta {
     if a_touched[t] { continue }
-    let i0 = a.ti[t]
-    let i1 = a.tj[t]
-    let i2 = a.tk[t]
-    let shares_edge =
-      (active_a_verts[i0] && active_a_verts[i1]) ||
-      (active_a_verts[i1] && active_a_verts[i2]) ||
-      (active_a_verts[i2] && active_a_verts[i0])
-    if shares_edge || bvh_a.tri_boxes[t].overlaps(b_root, 1e-5) {
+    let i0 = a.ti[t]; let i1 = a.tj[t]; let i2 = a.tk[t]
+    // Fast skip: must share at least 2 vertices with cand_a to share an edge!
+    let c0 = cand_v[i0]
+    let c1 = cand_v[i1]
+    let c2 = cand_v[i2]
+    if !((c0 && c1) || (c1 && c2) || (c2 && c0)) { continue }
+    let e0 = if i0 < i1 { (i0, i1) } else { (i1, i0) }
+    let e1 = if i1 < i2 { (i1, i2) } else { (i2, i1) }
+    let e2 = if i2 < i0 { (i2, i0) } else { (i0, i2) }
+    if (c0 && c1 && cand_edges.get(e0).unwrap_or(false)) ||
+      (c1 && c2 && cand_edges.get(e1).unwrap_or(false)) ||
+      (c2 && c0 && cand_edges.get(e2).unwrap_or(false)) {
       a_touched[t] = true
-      touched_cnt = touched_cnt + 1
+      active_a.push(t)
     }
   }
+  // Intern ONLY vertices of active_a and b into local VertPool!
   let vp = vp_new(1e-7)
-  let va_map : Array[Int] = Array::make(nva, -1)
-  for t in 0..<nta {
-    if !a_touched[t] { continue }
-    let i0 = a.ti[t]
-    let i1 = a.tj[t]
-    let i2 = a.tk[t]
-    if va_map[i0] < 0 { va_map[i0] = vp_intern(vp, a.vert(i0)) }
-    if va_map[i1] < 0 { va_map[i1] = vp_intern(vp, a.vert(i1)) }
-    if va_map[i2] < 0 { va_map[i2] = vp_intern(vp, a.vert(i2)) }
+  let va_map : Map[Int, Int] = Map::with_capacity(active_a.length() * 2 + 8)
+  let vp_to_orig_a : Array[Int] = Array::with_capacity(active_a.length() * 2 + b.vert_count() + 16)
+  for k in 0..<active_a.length() {
+    let t = active_a[k]
+    let vs : Array[Int] = [a.ti[t], a.tj[t], a.tk[t]]
+    for c in 0..<3 {
+      let orig_v = vs[c]
+      if va_map.get(orig_v).is_none() {
+        let vid = vp_intern(vp, a.vert(orig_v))
+        while vp_to_orig_a.length() <= vid { vp_to_orig_a.push(-1) }
+        if vp_to_orig_a[vid] < 0 { vp_to_orig_a[vid] = orig_v }
+        va_map.set(orig_v, vid)
+      }
+    }
   }
   let vb_map : Array[Int] = Array::with_capacity(b.vert_count())
   for i in 0..<b.vert_count() {
@@ -1286,14 +1393,14 @@ fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> Mesh {
       segs_a, segs_b,
     )
   }
-  // Split only touched triangles of A!
+  // Split ONLY active_a triangles!
   let edge_splits_a : Map[(Int, Int), Array[Int]] = Map::with_capacity(64)
-  let pass1_a : Map[Int, Array[(Int, Int, Int)]] = Map::with_capacity(touched_cnt)
-  for t in 0..<nta {
-    if !a_touched[t] { continue }
-    let v0 = va_map[a.ti[t]]
-    let v1 = va_map[a.tj[t]]
-    let v2 = va_map[a.tk[t]]
+  let pass1_a : Map[Int, Array[(Int, Int, Int)]] = Map::with_capacity(active_a.length())
+  for k in 0..<active_a.length() {
+    let t = active_a[k]
+    let v0 = va_map.get(a.ti[t]).unwrap_or(0)
+    let v1 = va_map.get(a.tj[t]).unwrap_or(0)
+    let v2 = va_map.get(a.tk[t]).unwrap_or(0)
     match segs_a.get(t) {
       Some(segs) if segs.length() > 0 => {
         pass1_a.set(t, split_triangle_pslg(vp, v0, v1, v2, segs, edge_splits_a))
@@ -1301,116 +1408,212 @@ fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> Mesh {
       _ => ()
     }
   }
-  let sa_i : Array[Int] = Array::with_capacity(touched_cnt * 2)
-  let sa_j : Array[Int] = Array::with_capacity(touched_cnt * 2)
-  let sa_k : Array[Int] = Array::with_capacity(touched_cnt * 2)
-  let sa_m : Array[Int] = Array::with_capacity(touched_cnt * 2)
-  let sa_g : Array[Int] = Array::with_capacity(touched_cnt * 2)
-  for t in 0..<nta {
-    if !a_touched[t] { continue }
-    let v0 = va_map[a.ti[t]]
-    let v1 = va_map[a.tj[t]]
-    let v2 = va_map[a.tk[t]]
-    let e0 = if v0 < v1 { (v0, v1) } else { (v1, v0) }
-    let e1 = if v1 < v2 { (v1, v2) } else { (v2, v1) }
-    let e2 = if v2 < v0 { (v2, v0) } else { (v0, v2) }
-    let has_es =
-      edge_splits_a.get(e0).is_some() ||
-      edge_splits_a.get(e1).is_some() ||
-      edge_splits_a.get(e2).is_some()
-    let sub = if has_es {
+  let sa_i : Array[Int] = Array::with_capacity(active_a.length() * 2)
+  let sa_j : Array[Int] = Array::with_capacity(active_a.length() * 2)
+  let sa_k : Array[Int] = Array::with_capacity(active_a.length() * 2)
+  let sa_m : Array[Int] = Array::with_capacity(active_a.length() * 2)
+  let sa_g : Array[Int] = Array::with_capacity(active_a.length() * 2)
+  for k in 0..<active_a.length() {
+    let t = active_a[k]
+    let v0 = va_map.get(a.ti[t]).unwrap_or(0)
+    let v1 = va_map.get(a.tj[t]).unwrap_or(0)
+    let v2 = va_map.get(a.tk[t]).unwrap_or(0)
+    let p1 = pass1_a.get(t)
+    let sub = if needs_edge_resplit(edge_splits_a, v0, v1, v2, p1) {
       split_triangle_pslg(vp, v0, v1, v2, segs_a.get(t).unwrap_or([]), edge_splits_a)
     } else {
-      match pass1_a.get(t) {
+      match p1 {
         Some(s) => s
         None => [(v0, v1, v2)]
       }
     }
     let mid = a.mat_ids[t]
     let grp = a.face_groups[t]
-    for k in 0..<sub.length() {
-      let (x, y, z) = sub[k]
+    for s in 0..<sub.length() {
+      let (x, y, z) = sub[s]
       sa_i.push(x); sa_j.push(y); sa_k.push(z); sa_m.push(mid); sa_g.push(grp)
     }
   }
   let sb = split_mesh_with_segs(vp, b, vb_map, segs_b)
-  // Build output mesh: copy active vp vertices, then map untouched A vertices directly without welding!
-  let out = mesh_new()
-  out.materials.clear()
-  for i in 0..<a.materials.length() {
-    out.materials.push(a.materials[i])
-  }
-  if out.materials.length() == 0 {
-    out.materials.push(material_default())
-  }
-  let b_mat_remap : Array[Int] = Array::with_capacity(b.materials.length())
-  for i in 0..<b.materials.length() {
-    b_mat_remap.push(out.ensure_material(b.materials[i]))
-  }
-  let mut max_ga = -1
-  for i in 0..<a.face_groups.length() {
-    if a.face_groups[i] > max_ga { max_ga = a.face_groups[i] }
-  }
-  let g_off = max_ga + 1
-  for i in 0..<vp.vx.length() {
-    let _ = out.add_vert(vp.vx[i], vp.vy[i], vp.vz[i])
-  }
-  // Emit surviving untouched triangles of A (guaranteed OUTSIDE B since disjoint from B's AABB!)
+  // Deduplicate/cancel opposing triangles ONLY inside the local patch!
   let keep_outside_a = match op {
     Union | Cut => true
     Intersect => false
   }
-  if keep_outside_a {
-    for t in 0..<nta {
-      if a_touched[t] { continue }
-      let i0 = a.ti[t]
-      let i1 = a.tj[t]
-      let i2 = a.tk[t]
-      if va_map[i0] < 0 { va_map[i0] = out.add_vert(a.vx[i0], a.vy[i0], a.vz[i0]) }
-      if va_map[i1] < 0 { va_map[i1] = out.add_vert(a.vx[i1], a.vy[i1], a.vz[i1]) }
-      if va_map[i2] < 0 { va_map[i2] = out.add_vert(a.vx[i2], a.vy[i2], a.vz[i2]) }
-      out.add_tri(va_map[i0], va_map[i1], va_map[i2], a.mat_ids[t], a.face_groups[t])
+  let p_ti : Array[Int] = Array::with_capacity(sa_i.length() + sb.ti.length())
+  let p_tj : Array[Int] = Array::with_capacity(sa_i.length() + sb.ti.length())
+  let p_tk : Array[Int] = Array::with_capacity(sa_i.length() + sb.ti.length())
+  let p_m : Array[Int] = Array::with_capacity(sa_i.length() + sb.ti.length())
+  let p_g : Array[Int] = Array::with_capacity(sa_i.length() + sb.ti.length())
+  let p_alive : Array[Bool] = Array::with_capacity(sa_i.length() + sb.ti.length())
+  let p_seen : Map[(Int, Int, Int), Int] = Map::with_capacity(sa_i.length() + sb.ti.length() + 16)
+
+  let push_patch_tri = fn(ra : Int, rb : Int, rc : Int, mid : Int, grp : Int) -> Unit {
+    if ra == rb || rb == rc || rc == ra { return }
+    let mut x = ra; let mut y = rb; let mut z = rc
+    if y < x && y < z { let tmp = x; x = y; y = z; z = tmp }
+    else if z < x && z < y { let tmp = z; z = y; y = x; x = tmp }
+    let px_ = vp_get(vp, x); let py_ = vp_get(vp, y); let pz_ = vp_get(vp, z)
+    if py_.sub(px_).cross(pz_.sub(px_)).len_sq() <= 1e-24 { return }
+    match p_seen.get((x, z, y)) {
+      Some(opp) if p_alive[opp] => {
+        p_alive[opp] = false
+        p_seen.remove((x, z, y))
+        return
+      }
+      _ => ()
+    }
+    match p_seen.get((x, y, z)) {
+      Some(dup) if p_alive[dup] => return
+      _ => ()
+    }
+    let idx = p_ti.length()
+    p_seen.set((x, y, z), idx)
+    p_ti.push(x); p_tj.push(y); p_tk.push(z); p_m.push(mid); p_g.push(grp); p_alive.push(true)
+  }
+
+  let b_mat_remap : Array[Int] = Array::with_capacity(b.materials.length())
+  let out_mats = a.materials.copy()
+  if out_mats.length() == 0 { out_mats.push(material_default()) }
+  let tmp_m = Mesh::{ vx: [], vy: [], vz: [], ti: [], tj: [], tk: [], mat_ids: [], face_groups: [], materials: out_mats }
+  // For Cut with an uncolored default cutter, exposed cut walls inherit A's base material (standard CAD behavior!)
+  let inherit_cut_mat = match op {
+    Cut => b.materials.length() == 1 && b.materials[0].name == "default"
+    _ => false
+  }
+  for i in 0..<b.materials.length() {
+    if inherit_cut_mat {
+      b_mat_remap.push(0)
+    } else {
+      b_mat_remap.push(tmp_m.ensure_material(b.materials[i]))
     }
   }
-  // Emit surviving active triangles of A
+  let g_off = 10000
+
   for t in 0..<sa_i.length() {
-    let i0 = sa_i[t]
-    let i1 = sa_j[t]
-    let i2 = sa_k[t]
-    let cls = classify_tri_against_mesh(vp, i0, i1, i2, b, bvh_b)
+    let i0 = sa_i[t]; let i1 = sa_j[t]; let i2 = sa_k[t]
+    let cls = classify_tri_against_mesh(vp, i0, i1, i2, b, bvh_b, false)
     let keep = match op {
       Union => cls == 0 || cls == 2
       Intersect => cls == 1 || cls == 2
       Cut => cls == 0 || cls == 3
     }
-    if keep {
-      out.add_tri(i0, i1, i2, sa_m[t], sa_g[t])
-    }
+    if keep { push_patch_tri(i0, i1, i2, sa_m[t], sa_g[t]) }
   }
-  // Emit surviving triangles of B
   for t in 0..<sb.ti.length() {
-    let i0 = sb.ti[t]
-    let i1 = sb.tj[t]
-    let i2 = sb.tk[t]
-    let cls = classify_tri_against_mesh(vp, i0, i1, i2, a, bvh_a)
-    let mid = if sb.mat_ids[t] >= 0 && sb.mat_ids[t] < b_mat_remap.length() {
-      b_mat_remap[sb.mat_ids[t]]
-    } else {
-      0
-    }
+    let i0 = sb.ti[t]; let i1 = sb.tj[t]; let i2 = sb.tk[t]
+    let cls = classify_tri_against_mesh(vp, i0, i1, i2, a, slab_a, true)
+    let mid = if sb.mat_ids[t] >= 0 && sb.mat_ids[t] < b_mat_remap.length() { b_mat_remap[sb.mat_ids[t]] } else { 0 }
     let grp = if sb.face_groups[t] >= 0 { sb.face_groups[t] + g_off } else { -1 }
     match op {
-      Union => if cls == 0 { out.add_tri(i0, i1, i2, mid, grp) }
-      Intersect => if cls == 1 { out.add_tri(i0, i1, i2, mid, grp) }
-      Cut => if cls == 1 { out.add_tri(i0, i2, i1, mid, grp) }
+      Union => if cls == 0 { push_patch_tri(i0, i1, i2, mid, grp) }
+      Intersect => if cls == 1 { push_patch_tri(i0, i1, i2, mid, grp) }
+      Cut => if cls == 1 { push_patch_tri(i0, i2, i1, mid, grp) }
     }
   }
-  let welded = out.weld(1e-7)
-  let st = welded.audit_topology()
-  if st.boundary_edges == 0 && st.non_manifold_edges > 0 {
-    return resolve_pinch_edges(welded)
+
+  // Local patch topology verification in O(|patch|) — ZERO full-mesh audit!
+  // Compute expected boundary directed edges of `active_a` (edges shared with untouched A!)
+  let patch_dir : Map[(Int, Int), Int] = Map::with_capacity(p_ti.length() * 3 + 16)
+  if keep_outside_a {
+    // Register directed edges of untouched A that touch active_a's boundary (opposite of active_a's open rim!)
+    let act_dir : Map[(Int, Int), Int] = Map::with_capacity(active_a.length() * 3 + 8)
+    for k in 0..<active_a.length() {
+      let t = active_a[k]
+      let u0 = va_map.get(a.ti[t]).unwrap_or(0)
+      let u1 = va_map.get(a.tj[t]).unwrap_or(0)
+      let u2 = va_map.get(a.tk[t]).unwrap_or(0)
+      act_dir.set((u0, u1), act_dir.get((u0, u1)).unwrap_or(0) + 1)
+      act_dir.set((u1, u2), act_dir.get((u1, u2)).unwrap_or(0) + 1)
+      act_dir.set((u2, u0), act_dir.get((u2, u0)).unwrap_or(0) + 1)
+    }
+    let akeys = act_dir.keys()
+    for k in 0..<akeys.length() {
+      let (u, v) = akeys[k]
+      if act_dir.get((v, u)).unwrap_or(0) == 0 {
+        // (u -> v) is on active_a's outer boundary, so untouched_a provides twin (v -> u)!
+        patch_dir.set((v, u), patch_dir.get((v, u)).unwrap_or(0) + 1)
+      }
+    }
   }
-  welded
+  for t in 0..<p_ti.length() {
+    if !p_alive[t] { continue }
+    let i0 = p_ti[t]; let i1 = p_tj[t]; let i2 = p_tk[t]
+    patch_dir.set((i0, i1), patch_dir.get((i0, i1)).unwrap_or(0) + 1)
+    patch_dir.set((i1, i2), patch_dir.get((i1, i2)).unwrap_or(0) + 1)
+    patch_dir.set((i2, i0), patch_dir.get((i2, i0)).unwrap_or(0) + 1)
+  }
+  let mut p_boundary = 0
+  let mut p_non_mf = 0
+  let pkeys = patch_dir.keys()
+  for k in 0..<pkeys.length() {
+    let (u, v) = pkeys[k]
+    let fwd = patch_dir.get((u, v)).unwrap_or(0)
+    let rev = patch_dir.get((v, u)).unwrap_or(0)
+    if fwd + rev == 1 {
+      p_boundary = p_boundary + 1
+    } else if !(fwd == 1 && rev == 1) {
+      p_non_mf = p_non_mf + 1
+    }
+  }
+
+  // Splice untouched A + active patch directly WITHOUT full-mesh weld!
+  let out = mesh_new()
+  out.materials.clear()
+  for i in 0..<tmp_m.materials.length() { out.materials.push(tmp_m.materials[i]) }
+  if keep_outside_a {
+    // Copy A's vertex array verbatim so untouched A triangles keep exact vertex indices!
+    for i in 0..<nva {
+      out.vx.push(a.vx[i]); out.vy.push(a.vy[i]); out.vz.push(a.vz[i])
+    }
+    let vp_out_id : Array[Int] = Array::make(vp.vx.length(), -1)
+    for vid in 0..<vp.vx.length() {
+      if vid < vp_to_orig_a.length() && vp_to_orig_a[vid] >= 0 {
+        vp_out_id[vid] = vp_to_orig_a[vid]
+      }
+    }
+    // Emit untouched A triangles directly (0 hash lookups!)
+    for t in 0..<nta {
+      if a_touched[t] { continue }
+      out.add_tri(a.ti[t], a.tj[t], a.tk[t], a.mat_ids[t], a.face_groups[t])
+    }
+    // Emit surviving patch triangles
+    for t in 0..<p_ti.length() {
+      if !p_alive[t] { continue }
+      let v0 = p_ti[t]; let v1 = p_tj[t]; let v2 = p_tk[t]
+      if vp_out_id[v0] < 0 { vp_out_id[v0] = out.add_vert(vp.vx[v0], vp.vy[v0], vp.vz[v0]) }
+      if vp_out_id[v1] < 0 { vp_out_id[v1] = out.add_vert(vp.vx[v1], vp.vy[v1], vp.vz[v1]) }
+      if vp_out_id[v2] < 0 { vp_out_id[v2] = out.add_vert(vp.vx[v2], vp.vy[v2], vp.vz[v2]) }
+      out.add_tri(vp_out_id[v0], vp_out_id[v1], vp_out_id[v2], p_m[t], p_g[t])
+    }
+    if p_boundary == 0 && p_non_mf == 0 {
+      return (out, true)
+    }
+    if p_boundary == 0 && p_non_mf > 0 {
+      let fixed = resolve_pinch_edges(out)
+      let st = fixed.audit_topology()
+      return (fixed, st.is_watertight && st.is_positive_volume)
+    }
+    return (out, false)
+  } else {
+    // Intersect: only patch triangles survive
+    for i in 0..<vp.vx.length() {
+      let _ = out.add_vert(vp.vx[i], vp.vy[i], vp.vz[i])
+    }
+    for t in 0..<p_ti.length() {
+      if p_alive[t] { out.add_tri(p_ti[t], p_tj[t], p_tk[t], p_m[t], p_g[t]) }
+    }
+    let clean = out.compact_unused_verts()
+    if p_boundary == 0 && p_non_mf == 0 {
+      return (clean, true)
+    }
+    if p_boundary == 0 && p_non_mf > 0 {
+      let fixed = resolve_pinch_edges(clean)
+      let st = fixed.audit_topology()
+      return (fixed, st.is_watertight && st.is_positive_volume)
+    }
+    return (clean, false)
+  }
 }
 
 /// Resolve 2-manifold tangent pinch edges (where two closed shells/holes kiss along a single edge:
@@ -1514,47 +1717,69 @@ fn resolve_pinch_edges(mesh : Mesh) -> Mesh {
   out
 }
 
-/// Execute a manifold CSG boolean with strict watertight validation.
-/// If `strict` is true, returns Err on non-watertight output or grazing approximation.
-pub fn csg_bool(a : Mesh, b : Mesh, op : BoolOp, strict : Bool) -> Result[CsgResult, String] {
+/// Execute a manifold CSG boolean with fast local topology check + optional coplanar simplification.
+fn csg_bool_inner(a : Mesh, b : Mesh, op : BoolOp, strict : Bool, simplify : Bool) -> Result[(Mesh, Bool), String] {
   if a.tri_count() == 0 {
     return match op {
-      Union => Ok(CsgResult::{ mesh: b.copy(), stats: b.audit_topology(), approximate: false })
-      Cut => Ok(CsgResult::{ mesh: mesh_new(), stats: mesh_new().audit_topology(), approximate: false })
-      Intersect => Ok(CsgResult::{ mesh: mesh_new(), stats: mesh_new().audit_topology(), approximate: false })
+      Union => Ok((b.copy(), false))
+      Cut | Intersect => Ok((mesh_new(), false))
     }
   }
   if b.tri_count() == 0 {
     return match op {
-      Union => Ok(CsgResult::{ mesh: a.copy(), stats: a.audit_topology(), approximate: false })
-      Cut => Ok(CsgResult::{ mesh: a.copy(), stats: a.audit_topology(), approximate: false })
-      Intersect => Ok(CsgResult::{ mesh: mesh_new(), stats: mesh_new().audit_topology(), approximate: false })
+      Union | Cut => Ok((a.copy(), false))
+      Intersect => Ok((mesh_new(), false))
     }
   }
-  let res = csg_execute_once(a, b, op)
-  let stats = res.audit_topology()
-  if res.tri_count() == 0 || (stats.is_watertight && stats.is_positive_volume) {
-    return Ok(CsgResult::{ mesh: res, stats, approximate: false })
+  let (res, local_ok) = csg_execute_once(a, b, op)
+  if res.tri_count() == 0 || local_ok {
+    let final_m = if simplify && res.tri_count() > 24 { mesh_simplify_coplanar(res) } else { res }
+    return Ok((final_m, false))
   }
-  // Fallback retry with deterministic micro-perturbation on B for grazing tangent coincidences
+  // Full weld + audit fallback before perturbation
+  let welded = res.weld(1e-7)
+  let stats = welded.audit_topology()
+  if stats.is_watertight && stats.is_positive_volume {
+    let final_m = if simplify && welded.tri_count() > 24 { mesh_simplify_coplanar(welded) } else { welded }
+    return Ok((final_m, false))
+  }
+  // Deterministic micro-perturbation fallback on B for grazing tangent coincidences
   let b_pert = b.transform(mat4_translate(1.37e-5, -2.11e-5, 1.73e-5))
-  let res2 = csg_execute_once(a, b_pert, op)
-  let stats2 = res2.audit_topology()
-  if stats2.is_watertight && stats2.is_positive_volume {
+  let (res2, local_ok2) = csg_execute_once(a, b_pert, op)
+  let ok2 = if local_ok2 { true } else {
+    let s2 = res2.weld(1e-7).audit_topology()
+    s2.is_watertight && s2.is_positive_volume
+  }
+  if ok2 {
     if strict {
       return Err("CHISEL_BOOLEAN_APPROXIMATE: exact boolean had boundary=" +
         stats.boundary_edges.to_string() + " non_manifold=" + stats.non_manifold_edges.to_string() +
         " (clean only with 2e-5 perturbation; use --no-strict or adjust tool overlap)")
     }
-    return Ok(CsgResult::{ mesh: res2, stats: stats2, approximate: true })
+    let clean2 = if local_ok2 { res2 } else { res2.weld(1e-7) }
+    let final_m = if simplify && clean2.tri_count() > 24 { mesh_simplify_coplanar(clean2) } else { clean2 }
+    return Ok((final_m, true))
   }
   if strict {
     Err("CHISEL_NON_WATERTIGHT: boolean produced boundary_edges=" +
       stats.boundary_edges.to_string() + " non_manifold_edges=" +
       stats.non_manifold_edges.to_string() + " degen=" + stats.degenerate_tris.to_string())
   } else {
-    Ok(CsgResult::{ mesh: res, stats, approximate: true })
+    Ok((welded, true))
   }
+}
+
+/// Execute a manifold CSG boolean with strict watertight validation and Link-Condition coplanar simplification.
+pub fn csg_bool(a : Mesh, b : Mesh, op : BoolOp, strict : Bool) -> Result[CsgResult, String] {
+  let (m, approx) = csg_bool_inner(a, b, op, strict, false)?
+  // Run coplanar simplification lazily when mesh isn't huge, or at finalize
+  let simp = if m.tri_count() > 24 && m.tri_count() < 2400 { mesh_simplify_coplanar(m) } else { m }
+  Ok(CsgResult::{ mesh: simp, stats: simp.audit_topology(), approximate: approx })
+}
+
+/// Fast CSG boolean for chained sequential ops (skips redundant full-mesh audit on intermediate steps!).
+pub fn csg_bool_fast(a : Mesh, b : Mesh, op : BoolOp, strict : Bool) -> Result[(Mesh, Bool), String] {
+  csg_bool_inner(a, b, op, strict, false)
 }
 
 pub fn csg_union(a : Mesh, b : Mesh, strict : Bool) -> Result[CsgResult, String] {
@@ -1569,9 +1794,144 @@ pub fn csg_intersect(a : Mesh, b : Mesh, strict : Bool) -> Result[CsgResult, Str
   csg_bool(a, b, BoolOp::Intersect, strict)
 }
 
+/// Exact T-junction-free manifold slicing of a mesh along an axis-aligned plane (axis: 0=X, 1=Y, 2=Z).
+/// Preserves exact geometry, normals, materials, and strict 2-manifold watertightness in O(|V| + |F|).
+fn mesh_slice_axis_plane(mesh : Mesh, axis : Int, coord : Double) -> Mesh {
+  let nv = mesh.vert_count()
+  let nt = mesh.tri_count()
+  let side : Array[Int] = Array::with_capacity(nv)
+  let dist : Array[Double] = Array::with_capacity(nv)
+  let mut any_pos = false
+  let mut any_neg = false
+  for i in 0..<nv {
+    let c = if axis == 0 { mesh.vx[i] } else if axis == 1 { mesh.vy[i] } else { mesh.vz[i] }
+    let d = c - coord
+    dist.push(d)
+    if d > 1e-7 {
+      side.push(1)
+      any_pos = true
+    } else if d < -1e-7 {
+      side.push(-1)
+      any_neg = true
+    } else {
+      side.push(0)
+    }
+  }
+  if !any_pos || !any_neg {
+    return mesh
+  }
+  let out = mesh_new()
+  out.materials.clear()
+  for i in 0..<mesh.materials.length() { out.materials.push(mesh.materials[i]) }
+  if out.materials.length() == 0 { out.materials.push(material_default()) }
+  for i in 0..<nv {
+    out.vx.push(mesh.vx[i]); out.vy.push(mesh.vy[i]); out.vz.push(mesh.vz[i])
+  }
+  let edge_mid : Map[(Int, Int), Int] = Map::with_capacity(64)
+  let get_mid = fn(u : Int, v : Int) -> Int {
+    let key = if u < v { (u, v) } else { (v, u) }
+    match edge_mid.get(key) {
+      Some(id) => id
+      None => {
+        let du = dist[u]
+        let dv = dist[v]
+        let t = du / (du - dv)
+        let x = if axis == 0 { coord } else { mesh.vx[u] + (mesh.vx[v] - mesh.vx[u]) * t }
+        let y = if axis == 1 { coord } else { mesh.vy[u] + (mesh.vy[v] - mesh.vy[u]) * t }
+        let z = if axis == 2 { coord } else { mesh.vz[u] + (mesh.vz[v] - mesh.vz[u]) * t }
+        let id = out.add_vert(x, y, z)
+        edge_mid.set(key, id)
+        id
+      }
+    }
+  }
+  for t in 0..<nt {
+    let i0 = mesh.ti[t]; let i1 = mesh.tj[t]; let i2 = mesh.tk[t]
+    let s0 = side[i0]; let s1 = side[i1]; let s2 = side[i2]
+    let mid = mesh.mat_ids[t]; let grp = mesh.face_groups[t]
+    let has_p = s0 > 0 || s1 > 0 || s2 > 0
+    let has_n = s0 < 0 || s1 < 0 || s2 < 0
+    if !has_p || !has_n {
+      out.add_tri(i0, i1, i2, mid, grp)
+      continue
+    }
+    if s0 == 0 || s1 == 0 || s2 == 0 {
+      // Rotate so `a` is the vertex on the plane
+      let (a, b, c) = if s0 == 0 { (i0, i1, i2) } else if s1 == 0 { (i1, i2, i0) } else { (i2, i0, i1) }
+      let m = get_mid(b, c)
+      out.add_tri(a, b, m, mid, grp)
+      out.add_tri(a, m, c, mid, grp)
+    } else {
+      // Rotate so `a` is the lone vertex on its side (b and c share the opposite side)
+      let (a, b, c) = if s0 != s1 && s0 != s2 {
+        (i0, i1, i2)
+      } else if s1 != s0 && s1 != s2 {
+        (i1, i2, i0)
+      } else {
+        (i2, i0, i1)
+      }
+      let mab = get_mid(a, b)
+      let mac = get_mid(a, c)
+      out.add_tri(a, mab, mac, mid, grp)
+      out.add_tri(mab, b, c, mid, grp)
+      out.add_tri(mab, c, mac, mid, grp)
+    }
+  }
+  out
+}
+
+/// Find clean gap separator planes between tool AABBs along `axis` (where zero tools cross the plane).
+fn collect_gap_planes(
+  tboxes : Array[Aabb],
+  axis : Int,
+  min_lim : Double,
+  max_lim : Double,
+  max_planes : Int,
+) -> Array[Double] {
+  let n = tboxes.length()
+  if n < 2 { return [] }
+  let lo : Array[Double] = Array::with_capacity(n)
+  let hi : Array[Double] = Array::with_capacity(n)
+  for i in 0..<n {
+    if axis == 0 { lo.push(tboxes[i].min_x); hi.push(tboxes[i].max_x) }
+    else if axis == 1 { lo.push(tboxes[i].min_y); hi.push(tboxes[i].max_y) }
+    else { lo.push(tboxes[i].min_z); hi.push(tboxes[i].max_z) }
+  }
+  // Sort intervals by `lo`
+  for i in 1..<n {
+    let kl = lo[i]; let kh = hi[i]
+    let mut j = i - 1
+    while j >= 0 && lo[j] > kl {
+      lo[j + 1] = lo[j]; hi[j + 1] = hi[j]
+      j = j - 1
+    }
+    lo[j + 1] = kl; hi[j + 1] = kh
+  }
+  let gaps : Array[Double] = []
+  let mut cur_hi = hi[0]
+  for i in 1..<n {
+    if lo[i] > cur_hi + 1e-4 {
+      let mid = 0.5 * (cur_hi + lo[i])
+      if mid > min_lim + 1e-3 && mid < max_lim - 1e-3 {
+        gaps.push(mid)
+      }
+    }
+    if hi[i] > cur_hi { cur_hi = hi[i] }
+  }
+  if gaps.length() <= max_planes {
+    return gaps
+  }
+  // Evenly subsample if too many gaps (e.g. 30 narrow columns -> 15 buckets)
+  let out : Array[Double] = Array::with_capacity(max_planes)
+  for k in 0..<max_planes {
+    let idx = (k * gaps.length()) / max_planes
+    out.push(gaps[idx])
+  }
+  out
+}
+
 /// Batch boolean for a list of tool meshes (e.g. `cut(cyl(...), at=[...])`).
-/// Greedily groups pairwise-disjoint tools into chunks (up to 16 per chunk) so multi-hole patterns
-/// execute in O(N/16) CSG passes instead of N sequential full-mesh passes.
+/// Uses clean gap-plane spatial cell isolation + O(|patch|) local-patch CSG + ONE final coplanar simplification!
 pub fn csg_bool_batch(
   target : Mesh,
   tools : Array[Mesh],
@@ -1584,46 +1944,70 @@ pub fn csg_bool_batch(
   if tools.length() == 1 {
     return csg_bool(target, tools[0], op, strict)
   }
-  let tool_boxes : Array[Aabb] = Array::with_capacity(tools.length())
-  for i in 0..<tools.length() {
-    tool_boxes.push(tools[i].bounds())
+  let n = tools.length()
+  let tboxes : Array[Aabb] = Array::with_capacity(n)
+  let order : Array[Int] = Array::with_capacity(n)
+  let cx : Array[Double] = Array::with_capacity(n)
+  let cy : Array[Double] = Array::with_capacity(n)
+  for i in 0..<n {
+    order.push(i)
+    let tb = tools[i].bounds()
+    tboxes.push(tb)
+    let c = tb.center()
+    cx.push(c.x)
+    cy.push(c.y)
   }
-  let used : Array[Bool] = Array::make(tools.length(), false)
-  let mut cur = target
-  let mut approx = false
-  let mut remaining = tools.length()
-  // Max disjoint tools merged per single CSG pass keeps per-triangle PSLG small & linear!
-  let max_chunk = 8
-  while remaining > 0 {
-    let chunk_boxes : Array[Aabb] = []
-    let mut batch_mesh = mesh_new()
-    let mut chunk_n = 0
-    for i in 0..<tools.length() {
-      if used[i] { continue }
-      let bi = tool_boxes[i]
-      let mut overlaps_chunk = false
-      for k in 0..<chunk_boxes.length() {
-        if bi.overlaps(chunk_boxes[k], 1e-4) {
-          overlaps_chunk = true
-          break
-        }
-      }
-      if !overlaps_chunk {
-        used[i] = true
-        remaining = remaining - 1
-        chunk_boxes.push(bi)
-        if chunk_n == 0 {
-          batch_mesh = tools[i].copy()
-        } else {
-          batch_mesh = batch_mesh.merge(tools[i])
-        }
-        chunk_n = chunk_n + 1
-        if chunk_n >= max_chunk { break }
+  // Check whether tools are pairwise disjoint (if so, spatial ordering is 100% order-independent!)
+  let mut disjoint = true
+  for i in 0..<n {
+    if !disjoint { break }
+    let bi = tboxes[i]
+    for j in (i + 1)..<n {
+      if bi.overlaps(tboxes[j], 1e-5) {
+        disjoint = false
+        break
       }
     }
-    let res = csg_bool(cur, batch_mesh, op, strict)?
-    if res.approximate { approx = true }
-    cur = res.mesh
   }
-  Ok(CsgResult::{ mesh: cur, stats: cur.audit_topology(), approximate: approx })
+  if disjoint {
+    for i in 1..<n {
+      let ki = order[i]
+      let kx = cx[ki]; let ky = cy[ki]
+      let mut j = i - 1
+      while j >= 0 && (cx[order[j]] > kx + 1e-6 || (math_abs(cx[order[j]] - kx) <= 1e-6 && cy[order[j]] > ky)) {
+        order[j + 1] = order[j]
+        j = j - 1
+      }
+      order[j + 1] = ki
+    }
+  }
+  // Isolate large flat faces into clean local cells along tool-gap planes (eliminates cross-plate fan slivers!)
+  let mut cur = target
+  let mut sliced = false
+  if n >= 8 && target.tri_count() < n * 24 {
+    let tb = target.bounds()
+    let gx = collect_gap_planes(tboxes, 0, tb.min_x, tb.max_x, 14)
+    let gy = collect_gap_planes(tboxes, 1, tb.min_y, tb.max_y, 14)
+    let gz = collect_gap_planes(tboxes, 2, tb.min_z, tb.max_z, 8)
+    for k in 0..<gx.length() { cur = mesh_slice_axis_plane(cur, 0, gx[k]); sliced = true }
+    for k in 0..<gy.length() { cur = mesh_slice_axis_plane(cur, 1, gy[k]); sliced = true }
+    for k in 0..<gz.length() { cur = mesh_slice_axis_plane(cur, 2, gz[k]); sliced = true }
+  }
+  let mut approx = false
+  for step in 0..<n {
+    let tool = tools[order[step]]
+    let (next_m, a_flag) = csg_bool_inner(cur, tool, op, strict, false)?
+    if a_flag { approx = true }
+    cur = next_m
+    if !sliced && (step + 1) % 16 == 0 && step + 1 < n {
+      cur = mesh_simplify_coplanar(cur)
+    }
+  }
+  let clean = mesh_simplify_coplanar(cur.compact_unused_verts())
+  let st = clean.audit_topology()
+  if strict && clean.tri_count() > 0 && (!st.is_watertight || !st.is_positive_volume) {
+    return Err("CHISEL_NON_WATERTIGHT: batch boolean produced boundary=" +
+      st.boundary_edges.to_string() + " non_manifold=" + st.non_manifold_edges.to_string())
+  }
+  Ok(CsgResult::{ mesh: clean, stats: st, approximate: approx })
 }

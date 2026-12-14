@@ -45,6 +45,7 @@ pub struct Session {
   mut part_hidden : Map[String, Bool]
   mut part_pivots : Map[String, geom::Vec3]
   mut approximate : Bool
+  mut needs_simplify : Bool
   undo_stack : Array[Snapshot]
   checkpoints : Map[String, Snapshot]
 }
@@ -63,6 +64,7 @@ pub fn session_new() -> Session {
     part_hidden: Map::with_capacity(16),
     part_pivots: Map::with_capacity(16),
     approximate: false,
+    needs_simplify: false,
     undo_stack: [],
     checkpoints: Map::with_capacity(8),
   }
@@ -372,9 +374,10 @@ fn apply_pipe_op(
       }
       Some(_) => return Err(op + ".at must be a 3D tuple or list of 3D tuples")
       None => {
-        let r = geom::csg_bool(target, tool, bool_op, strict)?
-        if r.approximate { sess.approximate = true }
-        return Ok(r.mesh)
+        let (m, approx) = geom::csg_bool_fast(target, tool, bool_op, strict)?
+        if approx { sess.approximate = true }
+        sess.needs_simplify = true
+        return Ok(m)
       }
     }
   }
@@ -793,6 +796,84 @@ fn eval_builtin_call(
   Err("unknown function `" + name + "`")
 }
 
+fn norm_bool_op(op : String) -> Option[geom::BoolOp] {
+  if op == "union" || op == "add" {
+    Some(geom::BoolOp::Union)
+  } else if op == "cut" || op == "sub" {
+    Some(geom::BoolOp::Cut)
+  } else {
+    None
+  }
+}
+
+fn has_named_arg(raw : Array[CallArg], key : String) -> Bool {
+  for i in 0..<raw.length() {
+    if raw[i].name == key { return true }
+  }
+  false
+}
+
+fn expr_uses_ident(expr : Expr, target : String) -> Bool {
+  match expr {
+    ENum(_) | EStr(_) => false
+    EIdent(id) => id == target
+    ETuple(xs) | EList(xs) => {
+      for i in 0..<xs.length() { if expr_uses_ident(xs[i], target) { return true } }
+      false
+    }
+    EListComp(body, var_name, iter_e) => {
+      if expr_uses_ident(iter_e, target) { return true }
+      if var_name == target { return false }
+      expr_uses_ident(body, target)
+    }
+    ENeg(inner) => expr_uses_ident(inner, target)
+    EBin(_, l, r) => expr_uses_ident(l, target) || expr_uses_ident(r, target)
+    ECall(_, raw_args) => {
+      for i in 0..<raw_args.length() {
+        if expr_uses_ident(raw_args[i].expr, target) { return true }
+      }
+      false
+    }
+    EPipe(lhs, _, raw_args) => {
+      if expr_uses_ident(lhs, target) { return true }
+      for i in 0..<raw_args.length() {
+        if expr_uses_ident(raw_args[i].expr, target) { return true }
+      }
+      false
+    }
+  }
+}
+
+fn collect_bool_tool_meshes(
+  sess : Session,
+  raw_args : Array[CallArg],
+  strict : Bool,
+  queries : Array[String],
+  pending_pivot : Array[Option[geom::Vec3]],
+  op_name : String,
+  out_tools : Array[geom::Mesh],
+) -> Result[Unit, String] {
+  let args = eval_call_args(sess, raw_args, strict, queries, pending_pivot)?
+  let pos = pos_args(args)
+  if pos.length() < 1 { return Err(op_name + " requires a tool mesh") }
+  let tool = as_mesh(pos[0], op_name)?
+  match find_named(args, "at") {
+    Some(VList(pts)) => {
+      for i in 0..<pts.length() {
+        let p = as_vec3(pts[i], op_name + ".at")?
+        out_tools.push(geom::op_move(tool, p.x, p.y, p.z))
+      }
+    }
+    Some(VTuple(ts)) if ts.length() == 3 => {
+      let p = as_vec3(Value::VTuple(ts), op_name + ".at")?
+      out_tools.push(geom::op_move(tool, p.x, p.y, p.z))
+    }
+    Some(_) => return Err(op_name + ".at must be a 3D tuple or list of 3D tuples")
+    None => out_tools.push(tool)
+  }
+  Ok(())
+}
+
 fn eval_expr(
   sess : Session,
   expr : Expr,
@@ -877,6 +958,42 @@ fn eval_expr(
       eval_builtin_call(sess, name, args, queries)
     }
     EPipe(lhs_e, op, raw_args) => {
+      // Coalesce consecutive same-op boolean pipe chains (`a | cut(t1) | cut(t2) | ...`) into one batch!
+      match norm_bool_op(op) {
+        Some(bool_op) => {
+          let chain_args : Array[Array[CallArg]] = [raw_args]
+          let mut base_e = lhs_e
+          while true {
+            match base_e {
+              EPipe(inner_lhs, inner_op, inner_args) => {
+                match norm_bool_op(inner_op) {
+                  Some(inner_bop) if inner_bop == bool_op => {
+                    chain_args.push(inner_args)
+                    base_e = inner_lhs
+                  }
+                  _ => break
+                }
+              }
+              _ => break
+            }
+          }
+          if chain_args.length() >= 2 {
+            let base_v = eval_expr(sess, base_e, strict, queries, pending_pivot)?
+            let target = as_mesh(base_v, "pipe `" + op + "`")?
+            let tools : Array[geom::Mesh] = Array::with_capacity(chain_args.length())
+            // Evaluate tools in exact left-to-right script order
+            let mut ci = chain_args.length() - 1
+            while ci >= 0 {
+              collect_bool_tool_meshes(sess, chain_args[ci], strict, queries, pending_pivot, op, tools)?
+              ci = ci - 1
+            }
+            let r = geom::csg_bool_batch(target, tools, bool_op, strict)?
+            if r.approximate { sess.approximate = true }
+            return Ok(Value::VMesh(r.mesh))
+          }
+        }
+        None => ()
+      }
       let lhs_v = eval_expr(sess, lhs_e, strict, queries, pending_pivot)?
       let target = as_mesh(lhs_v, "pipe `" + op + "`")?
       let args = eval_call_args(sess, raw_args, strict, queries, pending_pivot)?
@@ -900,7 +1017,89 @@ pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[Eval
   let before = clone_snapshot(self)
   let queries : Array[String] = []
   let updated : Array[String] = []
-  for i in 0..<stmts.length() {
+  let mut i = 0
+  while i < stmts.length() {
+    // Coalesce consecutive `x = x | cut(...)` / `x = x | add(...)` statements into one spatial batch!
+    let mut coalesced = false
+    match stmts[i] {
+      SAssign(name, EPipe(EIdent(lhs_id), op, raw_args)) if lhs_id == name => {
+        match norm_bool_op(op) {
+          Some(bool_op) => {
+            // Check how many consecutive statements apply the same boolean op to `name` without referencing `name` in tools
+            let mut end_i = i
+            while end_i < stmts.length() {
+              match stmts[end_i] {
+                SAssign(n2, EPipe(EIdent(l2), op2, args2)) if n2 == name && l2 == name => {
+                  match norm_bool_op(op2) {
+                    Some(bop2) if bop2 == bool_op => {
+                      let mut uses_self = false
+                      for a in 0..<args2.length() {
+                        if expr_uses_ident(args2[a].expr, name) { uses_self = true; break }
+                      }
+                      if uses_self { break }
+                      end_i = end_i + 1
+                    }
+                    _ => break
+                  }
+                }
+                _ => break
+              }
+            }
+            if end_i - i >= 2 {
+              coalesced = true
+              let pending_pivot : Array[Option[geom::Vec3]] = [None]
+              let step_res : Result[Unit, String] = match self.vars.get(name) {
+                Some(VMesh(target)) => {
+                  let tools : Array[geom::Mesh] = Array::with_capacity(end_i - i)
+                  let mut ok_t : Result[Unit, String] = Ok(())
+                  for k in i..<end_i {
+                    match stmts[k] {
+                      SAssign(_, EPipe(_, opk, argsk)) => {
+                        match collect_bool_tool_meshes(self, argsk, strict, queries, pending_pivot, opk, tools) {
+                          Ok(_) => ()
+                          Err(e) => { ok_t = Err(e); break }
+                        }
+                      }
+                      _ => ()
+                    }
+                  }
+                  match ok_t {
+                    Err(e) => Err(e)
+                    Ok(_) => {
+                      match geom::csg_bool_batch(target, tools, bool_op, strict) {
+                        Ok(r) => {
+                          if r.approximate { self.approximate = true }
+                          self.vars.set(name, Value::VMesh(r.mesh))
+                          if !name.starts_with("_") {
+                            register_part_name(self, name)
+                            self.part_hidden.set(name, false)
+                            updated.push(name)
+                          }
+                          Ok(())
+                        }
+                        Err(e) => Err(e)
+                      }
+                    }
+                  }
+                }
+                _ => Err("pipe `" + op + "`: expected mesh in `" + name + "`")
+              }
+              match step_res {
+                Ok(_) => { i = end_i }
+                Err(e) => {
+                  restore_snapshot(self, before)
+                  return Err(e)
+                }
+              }
+            }
+          }
+          None => ()
+        }
+        let _ = raw_args
+      }
+      _ => ()
+    }
+    if coalesced { continue }
     let pending_pivot : Array[Option[geom::Vec3]] = [None]
     let step_res : Result[Unit, String] = match stmts[i] {
       SAssign(name, expr) => {
@@ -952,8 +1151,26 @@ pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[Eval
         return Err(e)
       }
     }
+    i = i + 1
   }
   self.undo_stack.push(before)
+  // Finalize (compact + exact Link-Condition coplanar simplification) updated visible parts ONCE after chained CSG ops
+  if self.needs_simplify {
+    let seen_fin : Map[String, Bool] = Map::with_capacity(updated.length() + 4)
+    for i in 0..<updated.length() {
+      let pname = updated[i]
+      if seen_fin.get(pname).unwrap_or(false) { continue }
+      seen_fin.set(pname, true)
+      match self.vars.get(pname) {
+        Some(VMesh(m)) => {
+          let clean = geom::mesh_simplify_coplanar(m.compact_unused_verts())
+          self.vars.set(pname, Value::VMesh(clean))
+        }
+        _ => ()
+      }
+    }
+    self.needs_simplify = false
+  }
   Ok(EvalOutput::{ ok: true, queries, parts_updated: updated, approximate: self.approximate })
 }
 

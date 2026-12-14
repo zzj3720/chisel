@@ -66,16 +66,6 @@ fn bw_put(self : BitWriter, v : Int, bits : Int) -> Unit {
   }
 }
 
-fn bw_put_rev(self : BitWriter, code : Int, bits : Int) -> Unit {
-  let mut rev = 0
-  let mut c = code
-  for _ in 0..<bits {
-    rev = (rev << 1) | (c & 1)
-    c = c >> 1
-  }
-  bw_put(self, rev, bits)
-}
-
 fn bw_flush(self : BitWriter) -> Unit {
   if self.nbits > 0 {
     self.out.push((self.buf & 0xFF).to_byte())
@@ -84,20 +74,48 @@ fn bw_flush(self : BitWriter) -> Unit {
   }
 }
 
-fn emit_fixed_lit(bw : BitWriter, sym : Int) -> Unit {
-  if sym <= 143 {
-    bw_put_rev(bw, 0x30 + sym, 8)
-  } else if sym <= 255 {
-    bw_put_rev(bw, 0x190 + (sym - 144), 9)
-  } else if sym <= 279 {
-    bw_put_rev(bw, sym - 256, 7)
-  } else {
-    bw_put_rev(bw, 0xC0 + (sym - 280), 8)
-  }
+struct FixedTables {
+  lit_code : Array[Int]
+  lit_bits : Array[Int]
+  dist_rev5 : Array[Int]
+  len_base : Array[Int]
+  len_extra : Array[Int]
+  dist_base : Array[Int]
+  dist_extra : Array[Int]
 }
 
-fn emit_fixed_match(bw : BitWriter, length : Int, dist : Int) -> Unit {
-  // RFC 1951 length base/extra tables
+fn bit_rev(code : Int, bits : Int) -> Int {
+  let mut rev = 0
+  let mut c = code
+  for _ in 0..<bits {
+    rev = (rev << 1) | (c & 1)
+    c = c >> 1
+  }
+  rev
+}
+
+fn make_fixed_tables() -> FixedTables {
+  let lit_code : Array[Int] = Array::with_capacity(288)
+  let lit_bits : Array[Int] = Array::with_capacity(288)
+  for sym in 0..<288 {
+    if sym <= 143 {
+      lit_code.push(bit_rev(0x30 + sym, 8))
+      lit_bits.push(8)
+    } else if sym <= 255 {
+      lit_code.push(bit_rev(0x190 + (sym - 144), 9))
+      lit_bits.push(9)
+    } else if sym <= 279 {
+      lit_code.push(bit_rev(sym - 256, 7))
+      lit_bits.push(7)
+    } else {
+      lit_code.push(bit_rev(0xC0 + (sym - 280), 8))
+      lit_bits.push(8)
+    }
+  }
+  let dist_rev5 : Array[Int] = Array::with_capacity(32)
+  for di in 0..<32 {
+    dist_rev5.push(bit_rev(di, 5))
+  }
   let len_base : Array[Int] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
     35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
@@ -106,18 +124,6 @@ fn emit_fixed_match(bw : BitWriter, length : Int, dist : Int) -> Unit {
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
     3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
   ]
-  let mut li = 28
-  if length < 258 {
-    li = 0
-    while li < 27 && length >= len_base[li + 1] {
-      li = li + 1
-    }
-  }
-  emit_fixed_lit(bw, 257 + li)
-  if len_extra[li] > 0 {
-    bw_put(bw, length - len_base[li], len_extra[li])
-  }
-  // RFC 1951 distance base/extra tables
   let dist_base : Array[Int] = [
     1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
     257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
@@ -126,19 +132,41 @@ fn emit_fixed_match(bw : BitWriter, length : Int, dist : Int) -> Unit {
     0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
     7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
   ]
+  FixedTables::{ lit_code, lit_bits, dist_rev5, len_base, len_extra, dist_base, dist_extra }
+}
+
+fn emit_fixed_lit(bw : BitWriter, ft : FixedTables, sym : Int) -> Unit {
+  bw_put(bw, ft.lit_code[sym], ft.lit_bits[sym])
+}
+
+fn emit_fixed_match(bw : BitWriter, ft : FixedTables, length : Int, dist : Int) -> Unit {
+  let mut li = 28
+  if length < 258 {
+    li = 0
+    while li < 27 && length >= ft.len_base[li + 1] {
+      li = li + 1
+    }
+  }
+  emit_fixed_lit(bw, ft, 257 + li)
+  let le = ft.len_extra[li]
+  if le > 0 {
+    bw_put(bw, length - ft.len_base[li], le)
+  }
   let mut di = 0
-  while di < 29 && dist >= dist_base[di + 1] {
+  while di < 29 && dist >= ft.dist_base[di + 1] {
     di = di + 1
   }
-  bw_put_rev(bw, di, 5)
-  if dist_extra[di] > 0 {
-    bw_put(bw, dist - dist_base[di], dist_extra[di])
+  bw_put(bw, ft.dist_rev5[di], 5)
+  let de = ft.dist_extra[di]
+  if de > 0 {
+    bw_put(bw, dist - ft.dist_base[di], de)
   }
 }
 
-/// Fast single-pass LZ77 + RFC 1951 Fixed-Huffman zlib stream encoder.
+/// Fast single-pass LZ77 + RFC 1951 Fixed-Huffman zlib stream encoder (zero per-match allocations).
 fn zlib_compress_fast(raw : Array[Byte]) -> Array[Byte] {
   let n = raw.length()
+  let ft = make_fixed_tables()
   let bw = bw_new(n / 4 + 64)
   // zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits)
   bw.out.push((0x78).to_byte())
@@ -176,7 +204,7 @@ fn zlib_compress_fast(raw : Array[Byte]) -> Array[Byte] {
       }
     }
     if best_len >= 3 {
-      emit_fixed_match(bw, best_len, best_dist)
+      emit_fixed_match(bw, ft, best_len, best_dist)
       // Update hash for skipped bytes (up to 4 positions to keep speed high)
       let step_limit = if best_len < 4 { best_len } else { 4 }
       for k in 1..<step_limit {
@@ -190,12 +218,12 @@ fn zlib_compress_fast(raw : Array[Byte]) -> Array[Byte] {
       }
       i = i + best_len
     } else {
-      emit_fixed_lit(bw, raw[i].to_int() & 0xFF)
+      emit_fixed_lit(bw, ft, raw[i].to_int() & 0xFF)
       i = i + 1
     }
   }
   // End-of-block symbol 256
-  emit_fixed_lit(bw, 256)
+  emit_fixed_lit(bw, ft, 256)
   bw_flush(bw)
   // 4-byte big-endian Adler-32 checksum
   let ad = adler32(raw)

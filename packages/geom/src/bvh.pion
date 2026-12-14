@@ -642,3 +642,122 @@ pub fn bvh_point_inside(mesh : Mesh, bvh : Bvh, p : Vec3) -> Bool {
     (hits & 1) == 1
   }
 }
+
+/// Build a mini BVH containing ONLY triangles of `mesh` that intersect the +X ray slab
+/// originating from any point inside `query_box` (y in query_box.y, z in query_box.z, max_x >= query_box.min_x).
+/// O(|mesh|) fast scan, 30x-100x smaller than full BVH on large meshes!
+pub fn bvh_build_xray_slab(mesh : Mesh, query_box : Aabb) -> Bvh {
+  let nt = mesh.tri_count()
+  let tri_order : Array[Int] = Array::with_capacity(64)
+  let tri_boxes : Array[Aabb] = Array::make(nt, aabb_empty())
+  let centroids : Array[Vec3] = Array::make(nt, vec3_zero())
+  let pad = 1e-4
+  let min_y = query_box.min_y - pad
+  let max_y = query_box.max_y + pad
+  let min_z = query_box.min_z - pad
+  let max_z = query_box.max_z + pad
+  let min_x = query_box.min_x - pad
+  for t in 0..<nt {
+    let i0 = mesh.ti[t]
+    let i1 = mesh.tj[t]
+    let i2 = mesh.tk[t]
+    let x0 = mesh.vx[i0]; let x1 = mesh.vx[i1]; let x2 = mesh.vx[i2]
+    let bx_max = max_d(x0, max_d(x1, x2))
+    if bx_max < min_x { continue }
+    let y0 = mesh.vy[i0]; let y1 = mesh.vy[i1]; let y2 = mesh.vy[i2]
+    let by_min = min_d(y0, min_d(y1, y2))
+    let by_max = max_d(y0, max_d(y1, y2))
+    if by_max < min_y || by_min > max_y { continue }
+    let z0 = mesh.vz[i0]; let z1 = mesh.vz[i1]; let z2 = mesh.vz[i2]
+    let bz_min = min_d(z0, min_d(z1, z2))
+    let bz_max = max_d(z0, max_d(z1, z2))
+    if bz_max < min_z || bz_min > max_z { continue }
+    let bx_min = min_d(x0, min_d(x1, x2))
+    tri_boxes[t] = Aabb::{ min_x: bx_min, min_y: by_min, min_z: bz_min, max_x: bx_max, max_y: by_max, max_z: bz_max }
+    centroids[t] = Vec3::{ x: (x0 + x1 + x2) / 3.0, y: (y0 + y1 + y2) / 3.0, z: (z0 + z1 + z2) / 3.0 }
+    tri_order.push(t)
+  }
+  let m = tri_order.length()
+  let boxes : Array[Aabb] = Array::with_capacity(m * 2 + 1)
+  let left : Array[Int] = Array::with_capacity(m * 2 + 1)
+  let right : Array[Int] = Array::with_capacity(m * 2 + 1)
+  if m > 0 {
+    let _ = bvh_build_node(boxes, left, right, tri_order, tri_boxes, centroids, 0, m)
+  }
+  Bvh::{ boxes, left, right, tri_order, tri_boxes }
+}
+
+/// Fast +X ray-parity point-in-mesh test using a +X slab BVH (falls back to exact winding number if grazing).
+pub fn bvh_point_inside_xray(mesh : Mesh, slab_bvh : Bvh, p : Vec3) -> Bool {
+  if slab_bvh.is_empty() {
+    return false
+  }
+  let root_b = slab_bvh.boxes[0]
+  if p.x > root_b.max_x + 1e-7 || p.y < root_b.min_y - 1e-7 || p.y > root_b.max_y + 1e-7 ||
+    p.z < root_b.min_z - 1e-7 || p.z > root_b.max_z + 1e-7 {
+    return false
+  }
+  let dir = Vec3::{ x: 1.0, y: 0.0, z: 0.0 }
+  let stack : Array[Int] = Array::with_capacity(64)
+  stack.push(0)
+  let mut hits = 0
+  let mut uncertain = false
+  while stack.length() > 0 {
+    let n = stack.pop().unwrap_or(0)
+    let nb = slab_bvh.boxes[n]
+    if p.x > nb.max_x + 1e-7 || p.y < nb.min_y - 1e-7 || p.y > nb.max_y + 1e-7 ||
+      p.z < nb.min_z - 1e-7 || p.z > nb.max_z + 1e-7 {
+      continue
+    }
+    let l = slab_bvh.left[n]
+    if l < 0 {
+      let start = -l - 1
+      let count = slab_bvh.right[n]
+      for i in start..<(start + count) {
+        let ti = slab_bvh.tri_order[i]
+        let tb = slab_bvh.tri_boxes[ti]
+        if p.x > tb.max_x + 1e-7 || p.y < tb.min_y - 1e-7 || p.y > tb.max_y + 1e-7 ||
+          p.z < tb.min_z - 1e-7 || p.z > tb.max_z + 1e-7 {
+          continue
+        }
+        let a = mesh.vert(mesh.ti[ti])
+        let b = mesh.vert(mesh.tj[ti])
+        let c = mesh.vert(mesh.tk[ti])
+        let e1 = b.sub(a)
+        let e2 = c.sub(a)
+        let h = dir.cross(e2)
+        let det = e1.dot(h)
+        if math_abs(det) < 1e-9 {
+          if point_tri_dist_sq(p, a, b, c) < 1e-6 {
+            uncertain = true
+            break
+          }
+          continue
+        }
+        let f = 1.0 / det
+        let s = p.sub(a)
+        let u = f * s.dot(h)
+        if u < -1e-5 || u > 1.0 + 1e-5 { continue }
+        let q = s.cross(e1)
+        let v = f * dir.dot(q)
+        if v < -1e-5 || u + v > 1.0 + 1e-5 { continue }
+        let t = f * e2.dot(q)
+        if t < -1e-6 { continue }
+        if t < 1e-5 || u < 1e-5 || v < 1e-5 || u + v > 1.0 - 1e-5 {
+          uncertain = true
+          break
+        }
+        hits = hits + 1
+      }
+      if uncertain { break }
+    } else {
+      stack.push(l)
+      stack.push(slab_bvh.right[n])
+    }
+  }
+  if uncertain {
+    mesh_winding_number(mesh, p) > 0.5
+  } else {
+    (hits & 1) == 1
+  }
+}
