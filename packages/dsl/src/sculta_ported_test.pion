@@ -124,21 +124,25 @@ test "ported(sculta): solid validation rejects degenerate torus and zero-height 
 
 // Ported from sculta/tests/revolve-profile.tear.ts
 test "ported(sculta): revolve open profiles and closed rings (CW/CCW, z=0 and z=1e7)" {
-  let profiles : Array[String] = [
-    "[(4,0),(4,1)]",
-    "[(0.6,0),(0.6,1.4),(0.48,1.4),(0.48,0.14)]",
-    "[(0,0),(1,0),(1,2)]",
-    "[(30,0),(30,5),(14,5),(14,35),(30,35),(30,40)]",
-    "[(5,10000000),(10,10000000),(10,10000005),(5,10000005)]",
+  let profiles : Array[(String, Double)] = [
+    ("[(4,0),(4,1)]", 24.0 * math_sin(geom::PI / 24.0) * 16.0 * 1.0),
+    ("[(0.6,0),(0.6,1.4),(0.48,1.4),(0.48,0.14)]", -1.0),
+    ("[(0,0),(1,0),(1,2)]", 24.0 * math_sin(geom::PI / 24.0) * 1.0 * 2.0),
+    ("[(30,0),(30,5),(14,5),(14,35),(30,35),(30,40)]", -1.0),
+    ("[(5,10000000),(10,10000000),(10,10000005),(5,10000005)]", 24.0 * math_sin(geom::PI / 24.0) * 100.0 * 5.0),
   ]
   for i in 0..<profiles.length() {
+    let (prof, exp_v) = profiles[i]
     let sess = session_new()
-    let _ = match sess.eval("p = revolve(" + profiles[i] + ", segs=48)", true) {
+    let _ = match sess.eval("p = revolve(" + prof + ", segs=48)", true) {
       Ok(r) => r
       Err(e) => panic("revolve profile " + i.to_string() + " failed: " + e)
     }
     let st = sess.build_scene().parts[0].mesh.audit_topology()
     debug_assert(st.is_watertight && st.is_positive_volume, "revolve profile watertight")
+    if exp_v > 0.0 {
+      debug_assert(math_abs(st.signed_volume - exp_v) < 1e-4, "open revolve volume exact (<1e-4)")
+    }
   }
 
   // Closed toroidal ring at z=0 and huge z=10000000 in both CW and CCW winding
@@ -175,7 +179,16 @@ test "ported(sculta): near-contact union preserves exact 1e-6 overlap, flush, an
   debug_assert(st1.is_watertight, "near-contact 1e-6 overlap watertight")
   debug_assert(math_abs(st1.signed_volume - 15.999996) < 1e-9, "near-contact 1e-6 overlap volume exact (<1e-9)")
 
-  // 2. Exact flush (dx=2.0) and separated by 1e-6 (dx=2.000001) => vol = 16.0
+  // 2. Exact flush (dx=2.0) => vol = 16.0
+  let s_flush = session_new()
+  let _ = match s_flush.eval("joined = box(2, 2, 2) | add(box(2, 2, 2) | move(2.0, 0, 0))", true) {
+    Ok(r) => r
+    Err(e) => panic("near-contact exact flush failed: " + e)
+  }
+  let st_f = s_flush.build_scene().get_part("joined").unwrap_or(geom::part_new("none", geom::mesh_new())).mesh.audit_topology()
+  debug_assert(st_f.is_watertight && math_abs(st_f.signed_volume - 16.0) < 1e-9, "near-contact exact flush vol=16")
+
+  // 3. Separated by 1e-6 (dx=2.000001) => vol = 16.0
   let s2 = session_new()
   let _ = match s2.eval("joined = box(2, 2, 2) | add(box(2, 2, 2) | move(2.000001, 0, 0))", true) {
     Ok(r) => r
@@ -443,4 +456,32 @@ test "regression: flagship vault_lock multi-part assembly passes strict mode wit
   let audit = inspect::audit_scene(sess.build_scene(), 0.02)
   debug_assert(audit.ok, "vault_lock scene audit must be 100% clean (zero intersections, all watertight)")
   debug_assert(audit.parts.length() == 3, "vault_lock 3 visible parts")
+}
+
+// Regression test for multi-component pattern booleans (array as target, array as tool, swapped positions, nested cavity)
+test "regression: multi-component pattern CSG booleans classify every connected component accurately" {
+  // 1. Pattern as target (boxes at x=0 and x=5), tool box(2) enclosing x=5 OR x=0
+  let cases : Array[(String, Double, Double, Double)] = [
+    ("_pair = box(1) | pattern_linear(2, 5, 0, 0)\np = _pair | cut(box(2, at=(5,0,0)))", 1.0, -0.5, 0.5),
+    ("_pair = box(1) | pattern_linear(2, 5, 0, 0)\np = _pair | cut(box(2, at=(0,0,0)))", 1.0, 4.5, 5.5),
+    ("_pair = box(1) | pattern_linear(2, 5, 0, 0)\np = _pair | intersect(box(2, at=(5,0,0)))", 1.0, 4.5, 5.5),
+    ("_pair = box(1) | pattern_linear(2, 5, 0, 0)\np = _pair | intersect(box(2, at=(0,0,0)))", 1.0, -0.5, 0.5),
+    ("_pair = box(1) | pattern_linear(2, 5, 0, 0)\np = _pair | union(box(2, at=(5,0,0)))", 9.0, -0.5, 6.0),
+    ("_pair = box(1) | pattern_linear(2, 5, 0, 0)\np = _pair | union(box(2, at=(0,0,0)))", 9.0, -1.0, 5.5),
+    // 2. Pattern as tool (box(1) at x=0 inside box(4), box(1) at x=10 outside box(4))
+    ("_tools = box(1) | pattern_linear(2, 10, 0, 0)\np = box(4) | cut(_tools)", 63.0, -2.0, 2.0),
+    ("_tools = box(1) | pattern_linear(2, 10, 0, 0)\np = box(4) | intersect(_tools)", 1.0, -0.5, 0.5),
+    ("_tools = box(1) | pattern_linear(2, 10, 0, 0)\np = box(4) | union(_tools)", 65.0, -2.0, 10.5),
+  ]
+  for i in 0..<cases.length() {
+    let (code, exp_v, exp_x0, exp_x1) = cases[i]
+    let sess = session_new()
+    let _ = match sess.eval(code, true) { Ok(r) => r, Err(e) => panic("pattern bool case " + i.to_string() + ": " + e) }
+    let m = sess.build_scene().parts[0].mesh
+    let st = m.audit_topology()
+    let b = m.bounds()
+    debug_assert(st.is_watertight, "pattern case " + i.to_string() + " watertight")
+    debug_assert(math_abs(st.signed_volume - exp_v) < 1e-6, "pattern case " + i.to_string() + " exact volume")
+    debug_assert(math_abs(b.min_x - exp_x0) < 1e-5 && math_abs(b.max_x - exp_x1) < 1e-5, "pattern case " + i.to_string() + " exact x bounds")
+  }
 }

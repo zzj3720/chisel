@@ -2,7 +2,7 @@
 
 **A ~1.5 MB pure-Pion, zero-dependency, Agent-First 3D hard-surface modeling engine — CLI, MCP Server, and embeddable Pion geometry kernel for [Caliber](https://github.com/zzj3720/caliber).**
 
-Chisel replaces brittle headless Blender (`bpy`) scripting for hard-surface game props, mechanical assemblies, and level blockouts with a single native Pion binary (`1.47 MB`, `4.22 MB` peak RSS, zero GPU required for previews):
+Chisel replaces brittle headless Blender (`bpy`) scripting for hard-surface game props, mechanical assemblies, and level blockouts with a single native Pion binary (`1.52 MB`, `4.08 MB` peak RSS, zero GPU required for previews):
 
 - **Pure Pion, Zero External C/Rust Dependencies**: Double-precision SoA polyhedral mesh kernel, BVH acceleration, exact manifold CSG booleans, polyhedral bevel/fillet, constant-thickness shell, 2D concave extrude & lathe revolve, crease-aware normal splitting & box UV generation, glTF 2.0 `.glb` / `.obj` / `.stl` / Jolt collider export, and pure-CPU 4-view studio PNG renderer with RFC 1951 LZ77 Deflate compression.
 - **Built for AI Agents (`Chisel-Pipe` DSL + MCP)**: Compact declarative pipe syntax (`box(4, 2, 0.4) | bevel(vertical, 0.25, segs=3) | cut(cyl(0.5, 1))`), semantic edge/face selectors, transactional rollback on non-watertight booleans, checkpoints/undo, and a 4-tool stdio MCP server (`eval`, `inspect`, `tx`, `export`).
@@ -14,12 +14,12 @@ Full reproducible benchmark in [`bench/RESULTS.md`](bench/RESULTS.md) (`python3 
 
 | Metric (`flange_plate` + GLB export) | **Chisel (Pure Pion)** | Sculta (Rust v0.4.6) | Headless Blender |
 | --- | ---: | ---: | ---: |
-| Binary / install size | **1.47 MB** | 3.26 MB | ~950 MB |
-| Peak memory RSS | **4.22 MB** | 5.69 MB | 249.5 MB |
-| Cold wall-clock (`flange_plate` + GLB) | **15.5 ms** | 7.0 ms | 779.1 ms |
+| Binary / install size | **1.52 MB** | 3.26 MB | ~950 MB |
+| Peak memory RSS | **4.08 MB** | 5.44 MB | 250.6 MB |
+| Cold wall-clock (`flange_plate` + GLB) | **14.7 ms** | 6.7 ms | 740.2 ms |
 | Output triangle count (`flange_plate`) | **544** | 544 | — |
-| 512×512 4-view CPU PNG (`flange_plate`) | **21.1 ms** (`7.9 ms` PNG delta, `17.4 KB`) | 8.6 ms (`2.6 ms` delta, `31.1 KB`) | — |
-| 100-hole stress plate (`plate100_batch`, `g=100`) | **231.9 ms** (`PASS`) | 86.5 ms (`PASS`) | — |
+| 512×512 4-view CPU PNG (`flange_plate`) | **20.9 ms** (`~7.8 ms` delta, `17.4 KB`) | 8.9 ms (`~2.8 ms` delta, `31.1 KB`) | — |
+| 100-hole stress plate (`plate100_batch`, `g=100`) | **229.9 ms** (`PASS`) | 87.5 ms (`PASS`) | — |
 
 ## Architecture
 
@@ -37,7 +37,7 @@ cmd/
 ## Quick Start
 
 ```sh
-# Type-check & run all 33 workspace tests
+# Type-check & run all 34 workspace tests
 ./scripts/pion.sh check .
 ./scripts/pion.sh test --json .
 

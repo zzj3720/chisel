@@ -182,15 +182,31 @@ fn main(world : World) -> Unit {
       io_eprintln(world, "error: unknown view mode `" + view + "` (expected quad, iso, front, back, right, left, or top)")
       panic("invalid view mode")
     }
-    let (w, h) = parse_size_wh(size_s, 800, 600)
+    let (w, h) = match parse_size_wh_strict(size_s) {
+      Ok(wh) => wh
+      Err(e) => {
+        io_eprintln(world, "error: " + e)
+        panic("invalid size")
+      }
+    }
     if render_out != "" {
       outs.push(render_out)
     }
     if col_out != "" {
       outs.push(col_out)
     }
-    if strict && outs.length() > 0 && sc.parts.length() == 0 {
-      io_eprintln(world, "error: CHISEL_EMPTY_SCENE: no visible parts to export in strict mode")
+    // Pre-validate EVERY requested output path BEFORE writing the first file (atomic CLI error behavior!)
+    for k in 0..<outs.length() {
+      match validate_export_path(outs[k]) {
+        Ok(_) => ()
+        Err(e) => {
+          io_eprintln(world, "export error: " + e)
+          panic("invalid export path")
+        }
+      }
+    }
+    if strict && outs.length() > 0 && !scene_has_nonempty_mesh(sc) {
+      io_eprintln(world, "error: CHISEL_EMPTY_SCENE: no visible non-empty geometry to export in strict mode")
       panic("empty scene")
     }
     let exported_log : Array[String] = []

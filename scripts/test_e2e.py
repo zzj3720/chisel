@@ -60,49 +60,82 @@ def main() -> int:
             assert not out.exists(), f"{label} leaked output file"
             print(f"[PASS] strict rejection ({label}): rc={r.returncode}, no file written")
 
-        # 3. Full stdio MCP server transaction, view-validation, undo-parity, and per-part approximate isolation
+        # 2b. Atomic CLI --out pre-validation: --out first.glb --out second.bad writes ZERO files
+        ok_src = tmp / "atomic.chisel"
+        ok_src.write_text("p = box(1)\n")
+        first_glb = tmp / "first_should_not_exist.glb"
+        r_atom = run_cli(["eval", "--strict", "--out", str(first_glb), "--out", str(tmp / "second.bad"), str(ok_src)])
+        assert r_atom.returncode != 0 and not first_glb.exists(), "CLI wrote first.glb despite invalid second.bad"
+        print("[PASS] atomic CLI --out validation: rejected second.bad without writing first.glb")
+
+        # 3. Full stdio MCP server transaction, view/size-validation, undo-parity, empty-scene guard, write-fail rollback, and real approximate propagation
         bad_glb = tmp / "mcp_bad.glb"
         bad_png = tmp / "mcp_bad.png"
+        empty_glb = tmp / "mcp_empty.glb"
+        priv_glb = tmp / "mcp_priv.glb"
+        ovf_png = tmp / "mcp_ovf.png"
         q_glb = tmp / "mcp_q.glb"
+        p_glb = tmp / "mcp_p_approx.glb"
+        bare_glb = tmp / "mcp_bare_approx.glb"
         reqs = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
             # Failed eval must NOT leak checkpoint("leak")
             {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": 'tmp = box(1)\ncheckpoint("leak")\nbad = torus(1, 1)', "strict": True}}},
             {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "tx", "arguments": {"op": "restore", "name": "leak"}}},
-            # Invalid view:"sideways" must fail without mutating session or writing files
+            # Invalid view:"sideways" & overflow size 4294967424 must fail without mutating session or writing files
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "badv = box(1)", "view": "sideways", "out": [str(bad_glb), str(bad_png)]}}},
-            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "inspect", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "badsize = box(1)", "size": 4294967424, "out": [str(ovf_png)]}}},
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "inspect", "arguments": {}}},
+            # Empty intermediate solid in strict eval rejected immediately before checkpoint("mid")
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": 'p = box(1) | intersect(box(1, at=(5,0,0)))\ncheckpoint("mid")\np = box(1)', "strict": True}}},
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "tx", "arguments": {"op": "restore", "name": "mid"}}},
+            # Private-only helper with out must refuse writing empty GLB
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "_tool = box(1)", "strict": True, "out": [str(priv_glb)]}}},
+            # Failed file write (non-existent parent dir) must roll back BOTH part AND checkpoint("write_leak")!
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": 'tmpw = box(2)\ncheckpoint("write_leak")', "out": [str(tmp / "no_such_dir" / "x.glb")]}}},
+            {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "tx", "arguments": {"op": "restore", "name": "write_leak"}}},
             # DSL rollback + double undo parity (no double push!)
-            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "tx", "arguments": {"op": "checkpoint", "name": "empty"}}},
-            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "p = box(1)"}}},
-            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": 'rollback("empty")'}}},
-            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "tx", "arguments": {"op": "undo"}}},
-            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "inspect", "arguments": {}}},
-            {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "tx", "arguments": {"op": "undo"}}},
-            {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "inspect", "arguments": {}}},
-            # Per-part exact export & units("mm") scaling via MCP
-            {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": 'units("mm")\nq = box(120, 80, 10)', "strict": True}}},
-            {"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "export", "arguments": {"path": str(q_glb), "part": "q"}}},
+            {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "tx", "arguments": {"op": "checkpoint", "name": "empty"}}},
+            {"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "p = box(1)"}}},
+            {"jsonrpc": "2.0", "id": 15, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": 'rollback("empty")'}}},
+            {"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "tx", "arguments": {"op": "undo"}}},
+            {"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "inspect", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": {"name": "tx", "arguments": {"op": "undo"}}},
+            {"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {"name": "inspect", "arguments": {}}},
+            # Real approximate boolean isolation + bare expression propagation + units("mm") scaling!
+            {"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "p_approx = box(2) | add(box(1), at=(1.4999999, 0, 0))", "strict": True}}},
+            {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "p_approx = box(2) | add(box(1), at=(1.4999999, 0, 0))", "strict": False}}},
+            {"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "p_approx | move(0, 3, 0)", "strict": True}}},
+            {"jsonrpc": "2.0", "id": 23, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": 'units("mm")\nq = box(120, 80, 10)', "strict": True}}},
+            {"jsonrpc": "2.0", "id": 24, "method": "tools/call", "params": {"name": "export", "arguments": {"path": str(p_glb), "part": "p_approx"}}},
+            {"jsonrpc": "2.0", "id": 25, "method": "tools/call", "params": {"name": "export", "arguments": {"path": str(bare_glb), "part": "part"}}},
+            {"jsonrpc": "2.0", "id": 26, "method": "tools/call", "params": {"name": "export", "arguments": {"path": str(q_glb), "part": "q"}}},
         ]
         r = run_cli(["mcp"], stdin_data="\n".join(json.dumps(x) for x in reqs) + "\n")
         assert r.returncode == 0, f"mcp failed: {r.stderr}"
         resps = {json.loads(ln)["id"]: json.loads(ln) for ln in r.stdout.strip().splitlines()}
         assert resps[1]["result"]["serverInfo"]["name"] == "chisel"
         assert len(resps[2]["result"]["tools"]) == 4
-        assert resps[3]["result"]["isError"] is True
-        assert resps[4]["result"]["isError"] is True
-        assert resps[5]["result"]["isError"] is True
-        assert not bad_glb.exists() and not bad_png.exists()
-        assert len(json.loads(resps[6]["result"]["content"][0]["text"])["parts"]) == 0
-        assert [x["name"] for x in json.loads(resps[11]["result"]["content"][0]["text"])["parts"]] == ["p"]
-        assert len(json.loads(resps[13]["result"]["content"][0]["text"])["parts"]) == 0
-        assert resps[15]["result"]["isError"] is False
+        assert resps[3]["result"]["isError"] is True and resps[4]["result"]["isError"] is True
+        assert resps[5]["result"]["isError"] is True and not bad_glb.exists() and not bad_png.exists()
+        assert resps[6]["result"]["isError"] is True and not ovf_png.exists()
+        assert len(json.loads(resps[7]["result"]["content"][0]["text"])["parts"]) == 0
+        assert resps[8]["result"]["isError"] is True and resps[9]["result"]["isError"] is True
+        assert resps[10]["result"]["isError"] is True and not priv_glb.exists()
+        assert resps[11]["result"]["isError"] is True and resps[12]["result"]["isError"] is True
+        assert [x["name"] for x in json.loads(resps[17]["result"]["content"][0]["text"])["parts"]] == ["p"]
+        assert len(json.loads(resps[19]["result"]["content"][0]["text"])["parts"]) == 0
+        assert resps[20]["result"]["isError"] is True, "1e-7 grazing must fail strict"
+        assert resps[21]["result"]["isError"] is False
+        assert resps[24]["result"]["isError"] is False and glb_json(p_glb)["asset"]["extras"]["boolean_approximate"] is True
+        assert resps[25]["result"]["isError"] is False and glb_json(bare_glb)["asset"]["extras"]["boolean_approximate"] is True
+        assert resps[26]["result"]["isError"] is False
         qj = glb_json(q_glb)
         assert qj["asset"]["extras"]["boolean_approximate"] is False
         pos_acc = qj["accessors"][qj["meshes"][0]["primitives"][0]["attributes"]["POSITION"]]
         assert abs((pos_acc["max"][0] - pos_acc["min"][0]) - 0.12) < 1e-5
-        print("[PASS] stdio MCP e2e: init, 4 tools, checkpoint non-leak, view rejection, double-undo parity, units(mm) GLB")
+        print("[PASS] stdio MCP e2e: init, 4 tools, checkpoint/write-fail non-leak, view/size rejection, empty-scene guard, double-undo parity, real approximate bare-expr propagation & isolation, units(mm) GLB")
 
         # 4. External Pion workspace consuming geom/inspect/export/preview via [workspace.dependencies]
         ext = tmp / "ext_consumer"

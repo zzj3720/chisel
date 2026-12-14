@@ -1281,6 +1281,64 @@ fn classify_tri_against_mesh(
   if inside { 1 } else { 0 }
 }
 
+/// Split a mesh into its connected triangle components (using vertex connectivity) in O(|V| + |F|).
+fn split_mesh_components(mesh : Mesh) -> Array[Mesh] {
+  let nv = mesh.vert_count()
+  let nt = mesh.tri_count()
+  if nt == 0 { return [] }
+  let parent : Array[Int] = Array::with_capacity(nv)
+  for i in 0..<nv { parent.push(i) }
+  for t in 0..<nt {
+    uf_union(parent, mesh.ti[t], mesh.tj[t])
+    uf_union(parent, mesh.tj[t], mesh.tk[t])
+  }
+  let root_to_idx : Map[Int, Int] = Map::with_capacity(8)
+  let comp_tris : Array[Array[Int]] = []
+  for t in 0..<nt {
+    let r = uf_find(parent, mesh.ti[t])
+    match root_to_idx.get(r) {
+      Some(ci) => comp_tris[ci].push(t)
+      None => {
+        let ci = comp_tris.length()
+        root_to_idx.set(r, ci)
+        comp_tris.push([t])
+      }
+    }
+  }
+  if comp_tris.length() <= 1 {
+    return [mesh.copy()]
+  }
+  let out : Array[Mesh] = Array::with_capacity(comp_tris.length())
+  for ci in 0..<comp_tris.length() {
+    let cm = mesh_new()
+    cm.materials.clear()
+    for mi in 0..<mesh.materials.length() { cm.materials.push(mesh.materials[mi]) }
+    if cm.materials.length() == 0 { cm.materials.push(material_default()) }
+    let vmap : Map[Int, Int] = Map::with_capacity(comp_tris[ci].length() * 2)
+    let ts = comp_tris[ci]
+    for k in 0..<ts.length() {
+      let t = ts[k]
+      let vs : Array[Int] = [mesh.ti[t], mesh.tj[t], mesh.tk[t]]
+      let mapped : Array[Int] = Array::with_capacity(3)
+      for c in 0..<3 {
+        let ov = vs[c]
+        let nv_id = match vmap.get(ov) {
+          Some(id) => id
+          None => {
+            let id = cm.add_vert(mesh.vx[ov], mesh.vy[ov], mesh.vz[ov])
+            vmap.set(ov, id)
+            id
+          }
+        }
+        mapped.push(nv_id)
+      }
+      cm.add_tri(mapped[0], mapped[1], mapped[2], mesh.mat_ids[t], mesh.face_groups[t])
+    }
+    out.push(cm)
+  }
+  out
+}
+
 /// Fast local-patch CSG execution:
 /// - Never builds full BVH on A (uses O(|A|) AABB scan + +X ray-slab mini-BVH!)
 /// - Never re-welds or re-classifies untouched triangles of A (O(|patch|) splice!)
@@ -1330,14 +1388,57 @@ fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> (Mesh, Bool) {
     }
   }
   let slab_a = bvh_build_xray_slab(a, b_root)
-  // Disjoint triangle pairs path (nested or non-touching within AABB)
+  // Disjoint triangle pairs path: classify EACH connected component of A against B and B against A!
+  // Handles multi-component patterns/arrays (e.g. pattern_linear) + nested cavities with 100% exactness.
   if pairs.length() == 0 {
-    let a_in_b = if nta > 0 { bvh_point_inside(b, bvh_b, a.tri_centroid(0)) } else { false }
-    let b_in_a = if b.tri_count() > 0 { bvh_point_inside_xray(a, slab_a, b.tri_centroid(0)) } else { false }
-    let res = match op {
-      Union => if a_in_b { b.copy() } else if b_in_a { a.copy() } else { a.merge(b) }
-      Intersect => if a_in_b { a.copy() } else if b_in_a { b.copy() } else { mesh_new() }
-      Cut => if a_in_b { mesh_new() } else if b_in_a { a.merge(b.flip_winding()) } else { a.copy() }
+    let bvh_a = bvh_build(a)
+    let comps_a = split_mesh_components(a)
+    let comps_b = split_mesh_components(b)
+    let mut res = mesh_new()
+    res.materials.clear()
+    for i in 0..<a.materials.length() { res.materials.push(a.materials[i]) }
+    if res.materials.length() == 0 { res.materials.push(material_default()) }
+    let inherit_cut_mat = match op {
+      Cut => b.materials.length() == 1 && b.materials[0].name == "default"
+      _ => false
+    }
+    let mut has_any = false
+    for i in 0..<comps_a.length() {
+      let ca = comps_a[i]
+      if ca.tri_count() == 0 { continue }
+      let in_b = bvh_point_inside(b, bvh_b, ca.tri_centroid(0))
+      let keep = match op {
+        Union | Cut => !in_b
+        Intersect => in_b
+      }
+      if keep {
+        res = if has_any { res.merge(ca) } else { has_any = true; ca }
+      }
+    }
+    for i in 0..<comps_b.length() {
+      let cb = comps_b[i]
+      if cb.tri_count() == 0 { continue }
+      let in_a = bvh_point_inside(a, bvh_a, cb.tri_centroid(0))
+      let piece : Option[Mesh] = match op {
+        Union => if !in_a { Some(cb) } else { None }
+        Intersect => if in_a { Some(cb) } else { None }
+        Cut => if in_a {
+          let flipped = cb.flip_winding()
+          if inherit_cut_mat && a.materials.length() > 0 {
+            Some(flipped.with_material(a.materials[0]))
+          } else {
+            Some(flipped)
+          }
+        } else {
+          None
+        }
+      }
+      match piece {
+        Some(pm) => {
+          res = if has_any { res.merge(pm) } else { has_any = true; pm }
+        }
+        None => ()
+      }
     }
     return (res, true)
   }

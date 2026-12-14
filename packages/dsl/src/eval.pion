@@ -197,6 +197,14 @@ pub fn Session::undo(self : Session) -> Result[Unit, String] {
   }
 }
 
+/// Full atomic rollback of the most recent eval (including any checkpoints created inside that eval).
+pub fn Session::rollback_last_eval(self : Session) -> Unit {
+  match self.undo_stack.pop() {
+    Some(snap) => restore_snapshot(self, snap, true)
+    None => ()
+  }
+}
+
 pub fn Session::reset(self : Session) -> Unit {
   self.undo_stack.push(clone_snapshot_leaf(self))
   self.vars = Map::with_capacity(32)
@@ -1107,6 +1115,31 @@ fn register_part_name(sess : Session, name : String) -> Unit {
   sess.part_order.push(name)
 }
 
+fn validate_strict_solid(name : String, m : geom::Mesh) -> Result[Unit, String] {
+  if m.tri_count() == 0 {
+    return Err("CHISEL_EMPTY_SOLID: part `" + name + "` has 0 triangles (empty result in strict mode)")
+  }
+  let st = m.audit_topology()
+  if !st.is_watertight || !st.is_positive_volume || st.degenerate_tris > 0 {
+    return Err("CHISEL_INVALID_SOLID: part `" + name + "` failed strict manifold/volume check (boundary=" +
+      st.boundary_edges.to_string() + ", non_manifold=" + st.non_manifold_edges.to_string() +
+      ", degen=" + st.degenerate_tris.to_string() + ", vol=" + inspect::fmt_num(st.signed_volume) + ")")
+  }
+  Ok(())
+}
+
+fn expr_inherits_approx(sess : Session, expr : Expr) -> Bool {
+  if sess.stmt_approx { return true }
+  let ap_keys = sess.part_approx.keys()
+  for ak in 0..<ap_keys.length() {
+    let pn = ap_keys[ak]
+    if sess.part_approx.get(pn).unwrap_or(false) && expr_uses_ident(expr, pn) {
+      return true
+    }
+  }
+  false
+}
+
 /// Evaluate Chisel-Pipe script transactionally.
 /// On any error (including strict non-watertight boolean), rolls back session state completely!
 pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[EvalOutput, String] {
@@ -1207,22 +1240,19 @@ pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[Eval
       SAssign(name, expr) => {
         match eval_expr(self, expr, strict, queries, pending_pivot) {
           Ok(v) => {
-            self.vars.set(name, v)
             match v {
-              VMesh(_) => {
-                // Propagate approximate status only if this expression used an approximate boolean or derived from an approximate part
-                let mut inherited = self.stmt_approx
-                if !inherited {
-                  let ap_keys = self.part_approx.keys()
-                  for ak in 0..<ap_keys.length() {
-                    let pn = ap_keys[ak]
-                    if self.part_approx.get(pn).unwrap_or(false) && expr_uses_ident(expr, pn) {
-                      inherited = true
-                      break
+              VMesh(m) => {
+                // In strict mode, reject empty/invalid solids IMMEDIATELY (before any subsequent checkpoint can capture them!)
+                if strict && !name.starts_with("_") {
+                  if m.tri_count() == 0 {
+                    return {
+                      restore_snapshot(self, before, true)
+                      Err("CHISEL_EMPTY_SOLID: part `" + name + "` has 0 triangles (empty result in strict mode)")
                     }
                   }
                 }
-                self.part_approx.set(name, inherited)
+                self.vars.set(name, v)
+                self.part_approx.set(name, expr_inherits_approx(self, expr))
                 if !name.starts_with("_") {
                   register_part_name(self, name)
                   self.part_hidden.set(name, false)
@@ -1233,7 +1263,7 @@ pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[Eval
                   updated.push(name)
                 }
               }
-              _ => ()
+              _ => self.vars.set(name, v)
             }
             Ok(())
           }
@@ -1243,8 +1273,12 @@ pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[Eval
       SExpr(expr) => {
         match eval_expr(self, expr, strict, queries, pending_pivot) {
           Ok(VMesh(m)) => {
+            if strict && m.tri_count() == 0 {
+              restore_snapshot(self, before, true)
+              return Err("CHISEL_EMPTY_SOLID: part `part` has 0 triangles (empty result in strict mode)")
+            }
             self.vars.set("part", Value::VMesh(m))
-            self.part_approx.set("part", self.stmt_approx)
+            self.part_approx.set("part", expr_inherits_approx(self, expr))
             register_part_name(self, "part")
             self.part_hidden.set("part", false)
             match pending_pivot[0] {
@@ -1269,38 +1303,41 @@ pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[Eval
     i = i + 1
   }
   // Finalize (compact + exact Link-Condition coplanar simplification) & STRICT solid validation BEFORE committing!
-  let seen_fin : Map[String, Bool] = Map::with_capacity(updated.length() + 4)
-  for ui in 0..<updated.length() {
-    let pname = updated[ui]
-    if seen_fin.get(pname).unwrap_or(false) { continue }
-    seen_fin.set(pname, true)
-    match self.vars.get(pname) {
-      Some(VMesh(m0)) => {
-        let m = if self.needs_simplify {
+  if self.needs_simplify {
+    let seen_fin : Map[String, Bool] = Map::with_capacity(updated.length() + 4)
+    for ui in 0..<updated.length() {
+      let pname = updated[ui]
+      if seen_fin.get(pname).unwrap_or(false) { continue }
+      seen_fin.set(pname, true)
+      match self.vars.get(pname) {
+        Some(VMesh(m0)) => {
           let clean = geom::mesh_simplify_coplanar(m0.compact_unused_verts())
           self.vars.set(pname, Value::VMesh(clean))
-          clean
-        } else {
-          m0
         }
-        if strict {
-          if m.tri_count() == 0 {
-            restore_snapshot(self, before, true)
-            return Err("CHISEL_EMPTY_SOLID: part `" + pname + "` has 0 triangles (empty result in strict mode)")
-          }
-          let st = m.audit_topology()
-          if !st.is_watertight || !st.is_positive_volume || st.degenerate_tris > 0 {
-            restore_snapshot(self, before, true)
-            return Err("CHISEL_INVALID_SOLID: part `" + pname + "` failed strict manifold/volume check (boundary=" +
-              st.boundary_edges.to_string() + ", non_manifold=" + st.non_manifold_edges.to_string() +
-              ", degen=" + st.degenerate_tris.to_string() + ", vol=" + inspect::fmt_num(st.signed_volume) + ")")
-          }
-        }
+        _ => ()
       }
-      _ => ()
+    }
+    self.needs_simplify = false
+  }
+  if strict {
+    // Validate ALL visible parts in the scene (covers both updated parts AND parts restored via rollback!)
+    for pi in 0..<self.part_order.length() {
+      let pname = self.part_order[pi]
+      if self.part_hidden.get(pname).unwrap_or(false) { continue }
+      match self.vars.get(pname) {
+        Some(VMesh(m)) => {
+          match validate_strict_solid(pname, m) {
+            Ok(_) => ()
+            Err(e) => {
+              restore_snapshot(self, before, true)
+              return Err(e)
+            }
+          }
+        }
+        _ => ()
+      }
     }
   }
-  self.needs_simplify = false
   self.undo_stack.push(before)
   Ok(EvalOutput::{ ok: true, queries, parts_updated: updated, approximate: self.is_scene_approximate() })
 }

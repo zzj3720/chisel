@@ -142,12 +142,18 @@ def inspect_glb_part(glb_path: Path, part_name: str | None = None) -> dict:
     bin_off = 20 + jlen + 8
     bin_buf = data[bin_off:]
     nodes = gltf.get("nodes", [])
-    chosen = nodes[0]
+    chosen = None
     if part_name:
         for nd in nodes:
             if nd.get("name") == part_name:
                 chosen = nd
                 break
+        if chosen is None:
+            raise ValueError(f"target part `{part_name}` not found in GLB {glb_path}")
+    else:
+        if not nodes:
+            raise ValueError(f"empty GLB {glb_path}")
+        chosen = nodes[0]
     mesh = gltf["meshes"][chosen["mesh"]]
     tx, ty, tz = chosen.get("translation", [0.0, 0.0, 0.0])
     min_b = [1e30, 1e30, 1e30]
@@ -195,12 +201,16 @@ def parse_sculta_part(out: str, target_part: str | None = None) -> dict:
     )
     if not parts:
         return {"ok": False, "error": out.strip()[-200:]}
-    chosen = max(parts, key=lambda t: int(t[2]))
-    want = (target_part,) if target_part else ("p", "b", "f")
-    for t in parts:
-        if t[0] in want:
-            chosen = t
-            break
+    chosen = None
+    if target_part:
+        for t in parts:
+            if t[0] == target_part:
+                chosen = t
+                break
+        if chosen is None:
+            return {"ok": False, "error": f"target part `{target_part}` missing in Sculta output"}
+    else:
+        chosen = max(parts, key=lambda t: int(t[2]))
     return {
         "ok": chosen[3] == "ok" and chosen[4] == "0" and chosen[5] == "0",
         "part": chosen[0],
@@ -244,12 +254,16 @@ def run_chisel(
         walls.append(dt)
         last = json.loads(proc.stdout)
     parts = last["audit"]["parts"]
-    chosen = max(parts, key=lambda x: x["tris"])
-    want = (target_part,) if target_part else ("p", "b", "f")
-    for pt in parts:
-        if pt["name"] in want:
-            chosen = pt
-            break
+    chosen = None
+    if target_part:
+        for pt in parts:
+            if pt["name"] == target_part:
+                chosen = pt
+                break
+        if chosen is None:
+            return {"ok": False, "wall_ms": statistics.median(walls), "error": f"target part `{target_part}` missing in Chisel output"}
+    else:
+        chosen = max(parts, key=lambda x: x["tris"])
     return {
         "ok": bool(chosen["watertight"]) and chosen["boundary_edges"] == 0 and chosen["non_manifold_edges"] == 0,
         "part": chosen["name"],
@@ -325,12 +339,14 @@ def main() -> int:
         s_src = args.out_dir / f"{name}.sculta"
         c_glb = args.out_dir / f"{name}_chisel.glb"
         s_glb = args.out_dir / f"{name}_sculta.glb"
+        if c_glb.exists(): c_glb.unlink()
+        if s_glb.exists(): s_glb.unlink()
         c_src.write_text(c_code + "\n")
         s_src.write_text(s_code + "\n")
         rc = run_chisel(args.chisel, c_src, c_glb, None, args.reps, target_part="p")
         rs = run_sculta(args.sculta, s_src, s_glb, None, args.reps, target_part="p")
-        gc = inspect_glb_part(c_glb, "p") if rc["ok"] else None
-        gs = inspect_glb_part(s_glb, "p") if rs["ok"] else None
+        gc = inspect_glb_part(c_glb, "p") if (rc["ok"] and c_glb.is_file()) else None
+        gs = inspect_glb_part(s_glb, "p") if (rs["ok"] and s_glb.is_file()) else None
         if gc and gs:
             vdiff = abs(gc["vol"] - gs["vol"]) / max(abs(gs["vol"]), 1e-9) * 100.0
             bdiff = max(
@@ -396,26 +412,47 @@ def main() -> int:
     print("| Workload | Target | Status | Chisel ms | Sculta ms | Ratio | Tris (C/S) | Genus (C/S) | Vol Diff % |")
     print("|---|---|:---:|---:|---:|---:|---:|:---:|---:|")
     csg_dir = args.sculta_repo / "bench" / "csg"
-    stress_targets = {"bracket_agent": "b", "flange72_batch": "f"}
-    for sc_file in sorted(csg_dir.glob("*.sculta")):
-        name = sc_file.stem
-        tpart = stress_targets.get(name, "p")
+    expected_stress = [
+        ("bracket_agent", "b"),
+        ("chain40_holes", "p"),
+        ("flange72_batch", "f"),
+        ("mill_slots_bores", "p"),
+        ("plate100_batch", "p"),
+        ("plate20_batch", "p"),
+        ("seq24_bosses_union", "p"),
+        ("seq30_holes", "p"),
+    ]
+    if not csg_dir.is_dir():
+        print(f"ERROR: missing Sculta CSG benchmark directory: {csg_dir}", file=sys.stderr)
+        failures += len(expected_stress)
+    for name, tpart in expected_stress:
+        sc_file = csg_dir / f"{name}.sculta"
+        if not sc_file.is_file():
+            print(f"| {name} | `{tpart}` | FAIL (missing file) | - | - | - | -/- | -/- | - |")
+            failures += 1
+            report["csg_stress"].append({"workload": name, "target_part": tpart, "passed": False, "error": f"missing {sc_file}"})
+            continue
         c_glb = (args.out_dir / f"stress_{name}_chisel.glb") if name == "bracket_agent" else None
         s_glb = (args.out_dir / f"stress_{name}_sculta.glb") if name == "bracket_agent" else None
+        if c_glb and c_glb.exists(): c_glb.unlink()
+        if s_glb and s_glb.exists(): s_glb.unlink()
         rs = run_sculta(args.sculta, sc_file, s_glb, None, args.reps, target_part=tpart)
         rc = run_chisel(args.chisel, sc_file, c_glb, None, args.reps, target_part=tpart)
         if rc["ok"] and rs["ok"]:
             vdiff = abs(rc["vol"] - rs["vol"]) / max(abs(rs["vol"]), 1e-9) * 100.0
             bbox_ok = True
-            if c_glb and s_glb and c_glb.exists() and s_glb.exists():
-                gc = inspect_glb_part(c_glb, tpart)
-                gs = inspect_glb_part(s_glb, tpart)
-                bdiff = max(
-                    max(abs(gc["min"][k] - gs["min"][k]) for k in range(3)),
-                    max(abs(gc["max"][k] - gs["max"][k]) for k in range(3)),
-                )
-                bbox_ok = bdiff <= 1e-4
-                rc["glb_bbox_diff_m"] = bdiff
+            if c_glb is not None and s_glb is not None:
+                if not (c_glb.is_file() and s_glb.is_file()):
+                    bbox_ok = False
+                else:
+                    gc = inspect_glb_part(c_glb, tpart)
+                    gs = inspect_glb_part(s_glb, tpart)
+                    bdiff = max(
+                        max(abs(gc["min"][k] - gs["min"][k]) for k in range(3)),
+                        max(abs(gc["max"][k] - gs["max"][k]) for k in range(3)),
+                    )
+                    bbox_ok = bdiff <= 1e-4
+                    rc["glb_bbox_diff_m"] = bdiff
             passed = rc["genus"] == rs["genus"] and vdiff <= 0.05 and bbox_ok
             if not passed:
                 failures += 1
@@ -459,7 +496,7 @@ for x in (-1.4, 1.4):
 bpy.ops.export_scene.gltf(filepath={str(bpy_out)!r}, export_format='GLB')
 """)
         b_times = []
-        for _ in range(3):
+        for _ in range(args.reps):
             t0 = time.perf_counter()
             p = subprocess.run([blender, "--background", "--factory-startup", "--python", str(bpy_script)], capture_output=True, text=True, timeout=60)
             if p.returncode == 0:

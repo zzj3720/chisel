@@ -6,17 +6,39 @@ import "export"
 import "preview"
 import "dsl"
 
-fn parse_size_wh(s : String, def_w : Int, def_h : Int) -> (Int, Int) {
-  let idx = s.index_of("x")
-  if idx > 0 {
-    let ws = s.slice(0, idx)
-    let hs = s.slice(idx + 1, s.length())
-    match (ws.to_int(), hs.to_int()) {
-      (Some(w), Some(h)) if w >= 64 && h >= 64 => return (w, h)
-      _ => ()
-    }
+fn parse_size_wh_strict(s : String) -> Result[(Int, Int), String] {
+  if s == "" {
+    return Ok((800, 600))
   }
-  (def_w, def_h)
+  let idx = s.index_of("x")
+  if idx <= 0 || idx + 1 >= s.length() {
+    return Err("invalid size `" + s + "` (expected WxH between 64 and 8192, e.g. 800x600)")
+  }
+  let ws = s.slice(0, idx)
+  let hs = s.slice(idx + 1, s.length())
+  if ws.length() > 5 || hs.length() > 5 {
+    return Err("size out of range `" + s + "` (expected 64..8192)")
+  }
+  match (ws.to_int(), hs.to_int()) {
+    (Some(w), Some(h)) if w >= 64 && w <= 8192 && h >= 64 && h <= 8192 => Ok((w, h))
+    _ => Err("invalid size `" + s + "` (width and height must be integers in 64..8192)")
+  }
+}
+
+fn validate_export_path(path : String) -> Result[Unit, String] {
+  if path.ends_with(".glb") || path.ends_with(".obj") || path.ends_with(".stl") ||
+    path.ends_with(".png") || path.ends_with(".json") {
+    Ok(())
+  } else {
+    Err("unsupported export extension for `" + path + "` (use .glb, .obj, .stl, .png, or .json)")
+  }
+}
+
+fn scene_has_nonempty_mesh(sc : geom::Scene) -> Bool {
+  for i in 0..<sc.parts.length() {
+    if sc.parts[i].visible && sc.parts[i].mesh.tri_count() > 0 { return true }
+  }
+  false
 }
 
 pub fn write_scene_export(
@@ -132,7 +154,24 @@ pub fn handle_mcp_request(world : World, sess : dsl::Session, line : String) -> 
       if preview::parse_view_mode(view).is_none() {
         return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"unknown view mode `" + view + "`\"}", true))
       }
-      let (w, h) = parse_size_wh(j_str(j_get(args, "size"), "800x600"), 800, 600)
+      // Strict size validation: reject non-string/out-of-range values (e.g. 4294967424 or "0x0") before mutating session!
+      let (w, h) = match j_get(args, "size") {
+        None => (800, 600)
+        Some(JStr(ss)) => {
+          match parse_size_wh_strict(ss) {
+            Ok(wh) => wh
+            Err(e) => return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":" + j_escape(e) + "}", true))
+          }
+        }
+        Some(JNum(x)) => {
+          if x < 64.0 || x > 8192.0 || x != math_floor(x) {
+            return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"invalid numeric size (must be integer in 64..8192)\"}", true))
+          }
+          let xi = x.to_int()
+          (xi, xi)
+        }
+        Some(_) => return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"size must be a WxH string or integer in 64..8192\"}", true))
+      }
       // Validate all requested output paths up-front BEFORE mutating session or writing any file!
       let out_paths : Array[String] = []
       match j_get(args, "out") {
@@ -140,28 +179,33 @@ pub fn handle_mcp_request(world : World, sess : dsl::Session, line : String) -> 
           for i in 0..<paths.length() {
             match paths[i] {
               JStr(p) => {
-                if !(p.ends_with(".glb") || p.ends_with(".obj") || p.ends_with(".stl") || p.ends_with(".png") || p.ends_with(".json")) {
-                  return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"unsupported export extension for `" + p + "`\"}", true))
+                match validate_export_path(p) {
+                  Ok(_) => out_paths.push(p)
+                  Err(e) => return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":" + j_escape(e) + "}", true))
                 }
-                out_paths.push(p)
               }
-              _ => ()
+              _ => return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"out array entries must be file path strings\"}", true))
             }
           }
         }
-        _ => ()
+        Some(_) => return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"out must be an array of file paths\"}", true))
+        None => ()
       }
       match sess.eval(code, strict) {
         Err(e) => return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":" + j_escape(e) + "}", true))
         Ok(ev) => {
           let sc = sess.build_scene()
+          if out_paths.length() > 0 && !scene_has_nonempty_mesh(sc) {
+            sess.rollback_last_eval()
+            return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"CHISEL_EMPTY_SCENE: no visible non-empty geometry to export\"}", true))
+          }
           let written : Array[String] = []
           for i in 0..<out_paths.length() {
             let p = out_paths[i]
             match write_scene_export(world, sc, p, true, ev.approximate, view, w, h) {
               Ok(n) => written.push("{\"path\":" + j_escape(p) + ",\"bytes\":" + n.to_string() + "}")
               Err(e) => {
-                let _ = sess.undo()
+                sess.rollback_last_eval()
                 return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":" + j_escape(e) + "}", true))
               }
             }
@@ -235,7 +279,27 @@ pub fn handle_mcp_request(world : World, sess : dsl::Session, line : String) -> 
       if preview::parse_view_mode(view).is_none() {
         return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"unknown view mode `" + view + "`\"}", true))
       }
-      let (w, h) = parse_size_wh(j_str(j_get(args, "size"), "800x600"), 800, 600)
+      match validate_export_path(path) {
+        Ok(_) => ()
+        Err(e) => return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":" + j_escape(e) + "}", true))
+      }
+      let (w, h) = match j_get(args, "size") {
+        None => (800, 600)
+        Some(JStr(ss)) => {
+          match parse_size_wh_strict(ss) {
+            Ok(wh) => wh
+            Err(e) => return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":" + j_escape(e) + "}", true))
+          }
+        }
+        Some(JNum(x)) => {
+          if x < 64.0 || x > 8192.0 || x != math_floor(x) {
+            return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"invalid numeric size (must be integer in 64..8192)\"}", true))
+          }
+          let xi = x.to_int()
+          (xi, xi)
+        }
+        Some(_) => return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"size must be a WxH string or integer in 64..8192\"}", true))
+      }
       let z_up = j_bool(j_get(args, "z_up"), false)
       let full_sc = sess.build_scene()
       let (target_sc, is_approx) = if part_name != "" {
@@ -250,6 +314,9 @@ pub fn handle_mcp_request(world : World, sess : dsl::Session, line : String) -> 
         }
       } else {
         (full_sc, sess.is_scene_approximate())
+      }
+      if !scene_has_nonempty_mesh(target_sc) {
+        return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"CHISEL_EMPTY_SCENE: no visible non-empty geometry to export\"}", true))
       }
       match write_scene_export(world, target_sc, path, !z_up, is_approx, view, w, h) {
         Ok(n) => return Some(mcp_tool_result(id_json, "{\"ok\":true,\"path\":" + j_escape(path) + ",\"bytes\":" + n.to_string() + "}", false))
