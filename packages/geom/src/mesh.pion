@@ -553,6 +553,7 @@ pub fn Mesh::audit_topology(self : Mesh) -> TopologyStats {
   let mut degen = 0
   let mut vol6 = 0.0
   let mut area = 0.0
+  let ref_p = if nv > 0 { self.vert(0) } else { vec3_zero() }
   for t in 0..<nt {
     let a = self.ti[t]
     let b = self.tj[t]
@@ -566,12 +567,12 @@ pub fn Mesh::audit_topology(self : Mesh) -> TopologyStats {
     used_v[c] = true
     uf_union(parent, a, b)
     uf_union(parent, b, c)
-    let pa = self.vert(a)
-    let pb = self.vert(b)
-    let pc = self.vert(c)
+    let pa = self.vert(a).sub(ref_p)
+    let pb = self.vert(b).sub(ref_p)
+    let pc = self.vert(c).sub(ref_p)
     let cr = pb.sub(pa).cross(pc.sub(pa))
     let len = cr.len()
-    if len <= 1e-12 {
+    if len <= 1e-15 {
       degen = degen + 1
     }
     area = area + len * 0.5
@@ -621,7 +622,7 @@ pub fn Mesh::audit_topology(self : Mesh) -> TopologyStats {
     -1
   }
   let vol = vol6 / 6.0
-  let is_wt = nt > 0 && boundary == 0 && non_manifold == 0 && degen == 0
+  let is_wt = nt > 0 && boundary == 0 && non_manifold == 0 && degen == 0 && vol > 1e-12
   let is_mf = nt > 0 && non_manifold == 0
   TopologyStats::{
     vert_count: active_v,
@@ -661,10 +662,11 @@ pub fn part_with_pivot(name : String, mesh : Mesh, pivot : Vec3) -> Part {
 
 pub struct Scene {
   pub parts : Array[Part]
+  pub mut unit_scale : Double
 }
 
 pub fn scene_new() -> Scene {
-  Scene::{ parts: Array::with_capacity(8) }
+  Scene::{ parts: Array::with_capacity(8), unit_scale: 1.0 }
 }
 
 pub fn Scene::add_part(self : Scene, part : Part) -> Unit {

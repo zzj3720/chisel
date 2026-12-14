@@ -133,7 +133,60 @@ p = _oh | add(_ov)
 ]
 
 
-def parse_sculta_part(out: str) -> dict:
+def inspect_glb_part(glb_path: Path, part_name: str | None = None) -> dict:
+    """Independently parse exported GLB binary to verify world-space AABB and exact float32 signed volume."""
+    data = glb_path.read_bytes()
+    assert data[:4] == b"glTF"
+    jlen = struct.unpack("<I", data[12:16])[0]
+    gltf = json.loads(data[20 : 20 + jlen])
+    bin_off = 20 + jlen + 8
+    bin_buf = data[bin_off:]
+    nodes = gltf.get("nodes", [])
+    chosen = nodes[0]
+    if part_name:
+        for nd in nodes:
+            if nd.get("name") == part_name:
+                chosen = nd
+                break
+    mesh = gltf["meshes"][chosen["mesh"]]
+    tx, ty, tz = chosen.get("translation", [0.0, 0.0, 0.0])
+    min_b = [1e30, 1e30, 1e30]
+    max_b = [-1e30, -1e30, -1e30]
+    vol6 = 0.0
+    total_tris = 0
+    for prim in mesh["primitives"]:
+        p_acc = gltf["accessors"][prim["attributes"]["POSITION"]]
+        p_bv = gltf["bufferViews"][p_acc["bufferView"]]
+        p_start = p_bv.get("byteOffset", 0) + p_acc.get("byteOffset", 0)
+        verts = []
+        for i in range(p_acc["count"]):
+            x, y, z = struct.unpack_from("<fff", bin_buf, p_start + i * 12)
+            wx, wy, wz = x + tx, y + ty, z + tz
+            verts.append((wx, wy, wz))
+            if wx < min_b[0]: min_b[0] = wx
+            if wy < min_b[1]: min_b[1] = wy
+            if wz < min_b[2]: min_b[2] = wz
+            if wx > max_b[0]: max_b[0] = wx
+            if wy > max_b[1]: max_b[1] = wy
+            if wz > max_b[2]: max_b[2] = wz
+        i_acc = gltf["accessors"][prim["indices"]]
+        i_bv = gltf["bufferViews"][i_acc["bufferView"]]
+        i_start = i_bv.get("byteOffset", 0) + i_acc.get("byteOffset", 0)
+        ct = i_acc["componentType"]
+        fmt, step = ("<H", 2) if ct == 5123 else ("<I", 4)
+        idx = [struct.unpack_from(fmt, bin_buf, i_start + k * step)[0] for k in range(i_acc["count"])]
+        total_tris += len(idx) // 3
+        ref = verts[0] if verts else (0.0, 0.0, 0.0)
+        for k in range(0, len(idx), 3):
+            a = verts[idx[k]]; b = verts[idx[k + 1]]; c = verts[idx[k + 2]]
+            ax, ay, az = a[0] - ref[0], a[1] - ref[1], a[2] - ref[2]
+            bx, by, bz = b[0] - ref[0], b[1] - ref[1], b[2] - ref[2]
+            cx, cy, cz = c[0] - ref[0], c[1] - ref[1], c[2] - ref[2]
+            vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+    return {"tris": total_tris, "vol": vol6 / 6.0, "min": min_b, "max": max_b}
+
+
+def parse_sculta_part(out: str, target_part: str | None = None) -> dict:
     m_ok = re.search(r"OK \[([0-9.]+)ms\]", out)
     parts = re.findall(
         r"^- (\S+): V=(\d+) F=(\d+) WT=(\S+) NM=(\d+) B=(\d+) g=(-?\d+) vol=([-0-9.e+]+)",
@@ -142,14 +195,15 @@ def parse_sculta_part(out: str) -> dict:
     )
     if not parts:
         return {"ok": False, "error": out.strip()[-200:]}
-    # Take the part named 'p' or 'b' or 'f' or last largest part
     chosen = max(parts, key=lambda t: int(t[2]))
+    want = (target_part,) if target_part else ("p", "b", "f")
     for t in parts:
-        if t[0] in ("p", "b", "f"):
+        if t[0] in want:
             chosen = t
             break
     return {
         "ok": chosen[3] == "ok" and chosen[4] == "0" and chosen[5] == "0",
+        "part": chosen[0],
         "in_ms": float(m_ok.group(1)) if m_ok else 0.0,
         "verts": int(chosen[1]),
         "tris": int(chosen[2]),
@@ -164,7 +218,15 @@ def measure_rss_mb(cmd: list[str]) -> float:
     return int(m.group(1)) / (1024 * 1024) if m else 0.0
 
 
-def run_chisel(bin_path: Path, script_path: Path, out_glb: Path | None, out_png: Path | None, reps: int, size: str = "512x512") -> dict:
+def run_chisel(
+    bin_path: Path,
+    script_path: Path,
+    out_glb: Path | None,
+    out_png: Path | None,
+    reps: int,
+    size: str = "512x512",
+    target_part: str | None = None,
+) -> dict:
     cmd = [str(bin_path), "eval", "--strict", "--critique"]
     if out_glb:
         cmd += ["--out", str(out_glb)]
@@ -183,8 +245,14 @@ def run_chisel(bin_path: Path, script_path: Path, out_glb: Path | None, out_png:
         last = json.loads(proc.stdout)
     parts = last["audit"]["parts"]
     chosen = max(parts, key=lambda x: x["tris"])
+    want = (target_part,) if target_part else ("p", "b", "f")
+    for pt in parts:
+        if pt["name"] in want:
+            chosen = pt
+            break
     return {
         "ok": bool(chosen["watertight"]) and chosen["boundary_edges"] == 0 and chosen["non_manifold_edges"] == 0,
+        "part": chosen["name"],
         "wall_ms": statistics.median(walls),
         "in_ms": float(last["elapsed_ms"]),
         "verts": int(chosen["verts"]),
@@ -196,7 +264,14 @@ def run_chisel(bin_path: Path, script_path: Path, out_glb: Path | None, out_png:
     }
 
 
-def run_sculta(bin_path: Path, script_path: Path, out_glb: Path | None, out_png: Path | None, reps: int) -> dict:
+def run_sculta(
+    bin_path: Path,
+    script_path: Path,
+    out_glb: Path | None,
+    out_png: Path | None,
+    reps: int,
+    target_part: str | None = None,
+) -> dict:
     cmd = [str(bin_path), "eval", "--strict"]
     if out_glb:
         cmd += ["--out", str(out_glb)]
@@ -213,7 +288,7 @@ def run_sculta(bin_path: Path, script_path: Path, out_glb: Path | None, out_png:
             return {"ok": False, "wall_ms": dt, "error": (proc.stdout + proc.stderr).strip()[-240:]}
         walls.append(dt)
         last_out = proc.stdout + proc.stderr
-    info = parse_sculta_part(last_out)
+    info = parse_sculta_part(last_out, target_part=target_part)
     info["wall_ms"] = statistics.median(walls)
     info["glb_bytes"] = out_glb.stat().st_size if out_glb and out_glb.exists() else 0
     info["png_bytes"] = out_png.stat().st_size if out_png and out_png.exists() else 0
@@ -241,9 +316,10 @@ def main() -> int:
 
     print(f"Binary size: Chisel = {report['binary_bytes']['chisel']/1e6:.2f} MB | Sculta = {report['binary_bytes']['sculta']/1e6:.2f} MB\n")
 
-    print("## 1. Canonical 8 Hard-Surface Tasks (Cold Wall-Time + GLB Export)")
-    print("| Task | Chisel ms | Sculta ms | Ratio | Chisel tris | Sculta tris | Genus (C/S) | Vol Diff % | Chisel GLB | Sculta GLB |")
-    print("|---|---:|---:|---:|---:|---:|:---:|---:|---:|---:|")
+    failures = 0
+    print("## 1. Canonical 8 Hard-Surface Tasks (Cold Wall-Time + GLB Export + Independent GLB Audit)")
+    print("| Task | Chisel ms | Sculta ms | Ratio | Chisel tris | Sculta tris | Genus (C/S) | GLB Vol Diff % | BBox Max Diff | Chisel GLB | Sculta GLB | Status |")
+    print("|---|---:|---:|---:|---:|---:|:---:|---:|---:|---:|---:|:---:|")
     for name, c_code, s_code in CANONICAL_TASKS:
         c_src = args.out_dir / f"{name}.chisel"
         s_src = args.out_dir / f"{name}.sculta"
@@ -251,52 +327,110 @@ def main() -> int:
         s_glb = args.out_dir / f"{name}_sculta.glb"
         c_src.write_text(c_code + "\n")
         s_src.write_text(s_code + "\n")
-        rc = run_chisel(args.chisel, c_src, c_glb, None, args.reps)
-        rs = run_sculta(args.sculta, s_src, s_glb, None, args.reps)
-        vdiff = abs(rc["vol"] - rs["vol"]) / max(abs(rs["vol"]), 1e-9) * 100.0 if (rc["ok"] and rs["ok"]) else -1.0
+        rc = run_chisel(args.chisel, c_src, c_glb, None, args.reps, target_part="p")
+        rs = run_sculta(args.sculta, s_src, s_glb, None, args.reps, target_part="p")
+        gc = inspect_glb_part(c_glb, "p") if rc["ok"] else None
+        gs = inspect_glb_part(s_glb, "p") if rs["ok"] else None
+        if gc and gs:
+            vdiff = abs(gc["vol"] - gs["vol"]) / max(abs(gs["vol"]), 1e-9) * 100.0
+            bdiff = max(
+                max(abs(gc["min"][k] - gs["min"][k]) for k in range(3)),
+                max(abs(gc["max"][k] - gs["max"][k]) for k in range(3)),
+            )
+            passed = rc["ok"] and rs["ok"] and rc["genus"] == rs["genus"] and vdiff <= 0.05 and bdiff <= 1e-4
+        else:
+            vdiff, bdiff, passed = -1.0, -1.0, False
+        if not passed:
+            failures += 1
         ratio = rc["wall_ms"] / max(rs["wall_ms"], 1e-6)
+        status = "PASS" if passed else "FAIL"
         print(
             f"| {name} | {rc['wall_ms']:.1f} | {rs['wall_ms']:.1f} | {ratio:.2f}x | "
             f"{rc.get('tris','-')} | {rs.get('tris','-')} | {rc.get('genus','-')}/{rs.get('genus','-')} | "
-            f"{vdiff:.3f}% | {rc.get('glb_bytes',0)/1024:.1f}KB | {rs.get('glb_bytes',0)/1024:.1f}KB |"
+            f"{vdiff:.4f}% | {bdiff:.2e} | {rc.get('glb_bytes',0)/1024:.1f}KB | {rs.get('glb_bytes',0)/1024:.1f}KB | {status} |"
         )
-        report["canonical_tasks"].append({"task": name, "chisel": rc, "sculta": rs, "vol_diff_pct": vdiff})
+        report["canonical_tasks"].append({
+            "task": name,
+            "passed": passed,
+            "chisel": rc,
+            "sculta": rs,
+            "glb_chisel": gc,
+            "glb_sculta": gs,
+            "glb_vol_diff_pct": vdiff,
+            "glb_bbox_max_diff": bdiff,
+        })
 
-    # Measure RSS & Quad PNG render speed on flange_plate
+    # Measure RSS & apples-to-apples Quad PNG render speed on flange_plate (eval-only vs eval+PNG)
     flange_c = args.out_dir / "flange_plate.chisel"
     flange_s = args.out_dir / "flange_plate.sculta"
     rss_c = measure_rss_mb([str(args.chisel), "eval", "--strict", "--out", str(args.out_dir / "rss_c.glb"), str(flange_c)])
     rss_s = measure_rss_mb([str(args.sculta), "eval", "--strict", "--out", str(args.out_dir / "rss_s.glb"), str(flange_s)])
-    png_c = run_chisel(args.chisel, flange_c, None, args.out_dir / "flange_chisel_quad.png", args.reps, "512x512")
-    png_s = run_sculta(args.sculta, flange_s, None, args.out_dir / "flange_sculta_quad.png", args.reps)
+    eval_only_c = run_chisel(args.chisel, flange_c, None, None, args.reps, target_part="p")
+    eval_only_s = run_sculta(args.sculta, flange_s, None, None, args.reps, target_part="p")
+    png_c = run_chisel(args.chisel, flange_c, None, args.out_dir / "flange_chisel_quad.png", args.reps, "512x512", target_part="p")
+    png_s = run_sculta(args.sculta, flange_s, None, args.out_dir / "flange_sculta_quad.png", args.reps, target_part="p")
+    png_delta_c = max(0.0, png_c["wall_ms"] - eval_only_c["wall_ms"])
+    png_delta_s = max(0.0, png_s["wall_ms"] - eval_only_s["wall_ms"])
     # Also render quad PNGs for pipe_tee, beveled_enclosure, hex_nut for visual comparison!
     for qname in ("pipe_tee", "beveled_enclosure", "hex_nut"):
-        run_chisel(args.chisel, args.out_dir / f"{qname}.chisel", None, args.out_dir / f"{qname}_chisel_quad.png", 1, "512x512")
-        run_sculta(args.sculta, args.out_dir / f"{qname}.sculta", None, args.out_dir / f"{qname}_sculta_quad.png", 1)
+        run_chisel(args.chisel, args.out_dir / f"{qname}.chisel", None, args.out_dir / f"{qname}_chisel_quad.png", 1, "512x512", target_part="p")
+        run_sculta(args.sculta, args.out_dir / f"{qname}.sculta", None, args.out_dir / f"{qname}_sculta_quad.png", 1, target_part="p")
 
     report["rss_mb"] = {"chisel": rss_c, "sculta": rss_s}
-    report["quad_preview"] = {"chisel": png_c, "sculta": png_s}
+    report["quad_preview"] = {
+        "chisel": png_c,
+        "sculta": png_s,
+        "chisel_eval_only_ms": eval_only_c["wall_ms"],
+        "sculta_eval_only_ms": eval_only_s["wall_ms"],
+        "chisel_png_delta_ms": png_delta_c,
+        "sculta_png_delta_ms": png_delta_s,
+    }
     print(f"\nPeak RSS (flange_plate + GLB): Chisel = {rss_c:.2f} MB | Sculta = {rss_s:.2f} MB")
-    print(f"Quad PNG preview 512x512 (flange_plate): Chisel = {png_c['wall_ms']:.1f} ms ({png_c['png_bytes']/1024:.1f} KB) | Sculta = {png_s['wall_ms']:.1f} ms ({png_s['png_bytes']/1024:.1f} KB)\n")
+    print(
+        f"Quad PNG preview 512x512 (flange_plate): "
+        f"Chisel = {png_c['wall_ms']:.1f} ms (eval={eval_only_c['wall_ms']:.1f} ms, PNG delta={png_delta_c:.1f} ms, {png_c['png_bytes']/1024:.1f} KB) | "
+        f"Sculta = {png_s['wall_ms']:.1f} ms (eval={eval_only_s['wall_ms']:.1f} ms, PNG delta={png_delta_s:.1f} ms, {png_s['png_bytes']/1024:.1f} KB)\n"
+    )
 
-    print("## 2. Heavy CSG Stress Benchmarks (from sculta/bench/csg/*.sculta)")
-    print("| Workload | Chisel ok | Chisel ms | Sculta ms | Ratio | Genus (C/S) | Vol Diff % | Notes |")
-    print("|---|:---:|---:|---:|---:|:---:|---:|---|")
+    print(f"## 2. Heavy CSG Stress Benchmarks (from sculta/bench/csg/*.sculta, reps={args.reps})")
+    print("| Workload | Target | Status | Chisel ms | Sculta ms | Ratio | Tris (C/S) | Genus (C/S) | Vol Diff % |")
+    print("|---|---|:---:|---:|---:|---:|---:|:---:|---:|")
     csg_dir = args.sculta_repo / "bench" / "csg"
+    stress_targets = {"bracket_agent": "b", "flange72_batch": "f"}
     for sc_file in sorted(csg_dir.glob("*.sculta")):
         name = sc_file.stem
-        rs = run_sculta(args.sculta, sc_file, None, None, 3)
-        # Run exact same script on Chisel (note: Chisel supports units/add/cut/z0/at/axis/list-comp!)
-        rc = run_chisel(args.chisel, sc_file, None, None, 3)
+        tpart = stress_targets.get(name, "p")
+        c_glb = (args.out_dir / f"stress_{name}_chisel.glb") if name == "bracket_agent" else None
+        s_glb = (args.out_dir / f"stress_{name}_sculta.glb") if name == "bracket_agent" else None
+        rs = run_sculta(args.sculta, sc_file, s_glb, None, args.reps, target_part=tpart)
+        rc = run_chisel(args.chisel, sc_file, c_glb, None, args.reps, target_part=tpart)
         if rc["ok"] and rs["ok"]:
             vdiff = abs(rc["vol"] - rs["vol"]) / max(abs(rs["vol"]), 1e-9) * 100.0
+            bbox_ok = True
+            if c_glb and s_glb and c_glb.exists() and s_glb.exists():
+                gc = inspect_glb_part(c_glb, tpart)
+                gs = inspect_glb_part(s_glb, tpart)
+                bdiff = max(
+                    max(abs(gc["min"][k] - gs["min"][k]) for k in range(3)),
+                    max(abs(gc["max"][k] - gs["max"][k]) for k in range(3)),
+                )
+                bbox_ok = bdiff <= 1e-4
+                rc["glb_bbox_diff_m"] = bdiff
+            passed = rc["genus"] == rs["genus"] and vdiff <= 0.05 and bbox_ok
+            if not passed:
+                failures += 1
             ratio = rc["wall_ms"] / max(rs["wall_ms"], 1e-6)
-            note = "exact" if vdiff < 0.05 else f"vol diff {vdiff:.2f}%"
-            print(f"| {name} | PASS | {rc['wall_ms']:.1f} | {rs['wall_ms']:.1f} | {ratio:.2f}x | {rc['genus']}/{rs['genus']} | {vdiff:.3f}% | {note} |")
+            status = "PASS" if passed else "FAIL"
+            print(
+                f"| {name} | `{tpart}` | {status} | {rc['wall_ms']:.1f} | {rs['wall_ms']:.1f} | {ratio:.2f}x | "
+                f"{rc['tris']}/{rs['tris']} | {rc['genus']}/{rs['genus']} | {vdiff:.3f}% |"
+            )
         else:
-            err = rc.get("error", "").replace("\n", " ")[:70]
-            print(f"| {name} | FAIL | {rc['wall_ms']:.1f} | {rs['wall_ms']:.1f} | - | -/{rs.get('genus','-')} | - | {err} |")
-        report["csg_stress"].append({"workload": name, "chisel": rc, "sculta": rs})
+            failures += 1
+            passed = False
+            vdiff = -1.0
+            print(f"| {name} | `{tpart}` | FAIL | {rc['wall_ms']:.1f} | {rs['wall_ms']:.1f} | - | -/{rs.get('tris','-')} | -/{rs.get('genus','-')} | - |")
+        report["csg_stress"].append({"workload": name, "target_part": tpart, "passed": passed, "vol_diff_pct": vdiff, "chisel": rc, "sculta": rs})
 
     # Optional headless Blender comparison on flange_plate (cold start + GLB)
     blender = "/opt/homebrew/bin/blender"
@@ -336,9 +470,10 @@ bpy.ops.export_scene.gltf(filepath={str(bpy_out)!r}, export_format='GLB')
             report["blender_flange"] = {"wall_ms": b_med, "rss_mb": b_rss, "glb_bytes": bpy_out.stat().st_size if bpy_out.exists() else 0}
             print(f"\nHeadless Blender (flange_plate + GLB): {b_med:.1f} ms | Peak RSS = {b_rss:.1f} MB | GLB = {bpy_out.stat().st_size/1024:.1f} KB")
 
+    report["failures"] = failures
     (args.out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    print(f"\nSaved full JSON report to {args.out_dir / 'report.json'}")
-    return 0
+    print(f"\nSaved full JSON report to {args.out_dir / 'report.json'} (failures={failures})")
+    return 1 if failures > 0 else 0
 
 
 if __name__ == "__main__":

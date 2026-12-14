@@ -876,13 +876,13 @@ pub fn op_bevel(
     v_nbrs[u].push(v)
     v_nbrs[v].push(u)
   }
-  // Effective bevel width clamped safely to avoid edge inversion (allows exact half-edge rounding: 0.4995)
+  // Effective bevel width clamped safely to avoid edge inversion (allows exact 0.5 half-edge full rounding!)
   let mut max_safe_w = w
   for k in 0..<edge_keys.length() {
     let (u, v) = edge_keys[k]
     if selected_edges.get((u, v)).unwrap_or(false) {
-      let lim_u = if v_min_unbev[u] < 1e20 { v_min_unbev[u] * 0.4995 } else { v_min_all[u] * 0.495 }
-      let lim_v = if v_min_unbev[v] < 1e20 { v_min_unbev[v] * 0.4995 } else { v_min_all[v] * 0.495 }
+      let lim_u = if v_min_unbev[u] < 1e20 { v_min_unbev[u] * 0.5 } else { v_min_all[u] * 0.495 }
+      let lim_v = if v_min_unbev[v] < 1e20 { v_min_unbev[v] * 0.5 } else { v_min_all[v] * 0.495 }
       let lim = min_d(lim_u, lim_v)
       if lim < max_safe_w { max_safe_w = lim }
     }
@@ -1144,6 +1144,44 @@ pub fn op_bevel(
       }
     }
   }
+  // Build multi-segment circular fillet arcs for Case 3 vertices (e.g. top_rim / bottom_rim with segs > 1!)
+  let case3_arc : Map[Int, Array[Int]] = Map::with_capacity(nv)
+  if segs > 1 {
+    for v in 0..<nv {
+      if case3_slide_id[v] < 0 { continue }
+      let id_slide = case3_slide_id[v]
+      // Find the unique inset vertex on the cap face where both edges at v are beveled
+      let mut id_inset = -1
+      for fid in 0..<nf {
+        match face_vert_id.get((fid, v)) {
+          Some(vid) if vid != id_slide => {
+            id_inset = vid
+            break
+          }
+          _ => ()
+        }
+      }
+      if id_inset >= 0 {
+        let p0 = out.vert(id_inset)
+        let p1 = out.vert(id_slide)
+        let pv = mesh.vert(v)
+        let arc : Array[Int] = [id_inset]
+        let w_mid = 0.7071067811865475
+        for s in 1..<segs {
+          let t = s.to_double() / segs.to_double()
+          let u = 1.0 - t
+          let w0 = u * u
+          let w1 = 2.0 * u * t * w_mid
+          let w2 = t * t
+          let inv_w = 1.0 / (w0 + w1 + w2)
+          let pt = p0.scale(w0).add(pv.scale(w1)).add(p1.scale(w2)).scale(inv_w)
+          arc.push(out.add_vec3(pt))
+        }
+        arc.push(id_slide)
+        case3_arc.set(v, arc)
+      }
+    }
+  }
   // 2. Emit bevel strips along every selected feature edge (u -> v on fid, v -> u on gid)
   let mut strip_group = nf + 10
   for k in 0..<edge_keys.length() {
@@ -1169,7 +1207,29 @@ pub fn op_bevel(
     let mut arc_u : Option[Array[Int]] = None
     let mut arc_v : Option[Array[Int]] = None
     if segs > 1 {
-      // Search for cap faces holding arcs for eu and ev that connect uf..ug and vf..vg
+      // Search for Case 2 cap-face arcs OR Case 3 rim-corner arcs connecting uf..ug and vf..vg!
+      match case3_arc.get(eu) {
+        Some(a) if a.length() == segs + 1 => {
+          if a[0] == uf && a[segs] == ug {
+            arc_u = Some(a)
+          } else if a[0] == ug && a[segs] == uf {
+            let rev = a.copy(); rev.reverse()
+            arc_u = Some(rev)
+          }
+        }
+        _ => ()
+      }
+      match case3_arc.get(ev) {
+        Some(a) if a.length() == segs + 1 => {
+          if a[0] == vf && a[segs] == vg {
+            arc_v = Some(a)
+          } else if a[0] == vg && a[segs] == vf {
+            let rev = a.copy(); rev.reverse()
+            arc_v = Some(rev)
+          }
+        }
+        _ => ()
+      }
       for cf in 0..<nf {
         if cf == fid || cf == gid { continue }
         match case2_arc.get((cf, eu)) {

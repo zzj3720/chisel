@@ -40,12 +40,18 @@ pub fn write_scene_export(
     return Ok(txt.length())
   }
   if path.ends_with(".stl") {
-    let bs = export::export_mesh_stl_binary(scene.merged_mesh(), to_yup)
+    let us = if scene.unit_scale > 1e-12 { scene.unit_scale } else { 1.0 }
+    let raw_m = scene.merged_mesh()
+    let m = if math_abs(us - 1.0) > 1e-12 { geom::op_scale(raw_m, us, us, us) } else { raw_m }
+    let bs = export::export_mesh_stl_binary(m, to_yup)
     fs_write_bytes(world, path, bs)?
     return Ok(bs.length())
   }
   if path.ends_with(".png") {
-    let mode = preview::parse_view_mode(view_name).unwrap_or(preview::ViewMode::Quad)
+    let mode = match preview::parse_view_mode(view_name) {
+      Some(m) => m
+      None => return Err("unknown view mode `" + view_name + "` (expected quad, iso, front, back, right, left, or top)")
+    }
     let bs = preview::render_scene_png(scene, mode, w, h)
     fs_write_bytes(world, path, bs)?
     return Ok(bs.length())
@@ -123,27 +129,42 @@ pub fn handle_mcp_request(world : World, sess : dsl::Session, line : String) -> 
       let strict = j_bool(j_get(args, "strict"), true)
       let want_lint = j_bool(j_get(args, "lint"), false)
       let view = j_str(j_get(args, "view"), "quad")
+      if preview::parse_view_mode(view).is_none() {
+        return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"unknown view mode `" + view + "`\"}", true))
+      }
       let (w, h) = parse_size_wh(j_str(j_get(args, "size"), "800x600"), 800, 600)
+      // Validate all requested output paths up-front BEFORE mutating session or writing any file!
+      let out_paths : Array[String] = []
+      match j_get(args, "out") {
+        Some(JArr(paths)) => {
+          for i in 0..<paths.length() {
+            match paths[i] {
+              JStr(p) => {
+                if !(p.ends_with(".glb") || p.ends_with(".obj") || p.ends_with(".stl") || p.ends_with(".png") || p.ends_with(".json")) {
+                  return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"unsupported export extension for `" + p + "`\"}", true))
+                }
+                out_paths.push(p)
+              }
+              _ => ()
+            }
+          }
+        }
+        _ => ()
+      }
       match sess.eval(code, strict) {
         Err(e) => return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":" + j_escape(e) + "}", true))
         Ok(ev) => {
           let sc = sess.build_scene()
           let written : Array[String] = []
-          match j_get(args, "out") {
-            Some(JArr(paths)) => {
-              for i in 0..<paths.length() {
-                match paths[i] {
-                  JStr(p) => {
-                    match write_scene_export(world, sc, p, true, ev.approximate, view, w, h) {
-                      Ok(n) => written.push("{\"path\":" + j_escape(p) + ",\"bytes\":" + n.to_string() + "}")
-                      Err(e) => return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":" + j_escape(e) + "}", true))
-                    }
-                  }
-                  _ => ()
-                }
+          for i in 0..<out_paths.length() {
+            let p = out_paths[i]
+            match write_scene_export(world, sc, p, true, ev.approximate, view, w, h) {
+              Ok(n) => written.push("{\"path\":" + j_escape(p) + ",\"bytes\":" + n.to_string() + "}")
+              Err(e) => {
+                let _ = sess.undo()
+                return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":" + j_escape(e) + "}", true))
               }
             }
-            _ => ()
           }
           let sb = StringBuilder::with_capacity(512)
           sb.write_string("{\"ok\":true,\"parts\":[")
@@ -211,22 +232,26 @@ pub fn handle_mcp_request(world : World, sess : dsl::Session, line : String) -> 
       let path = j_str(j_get(args, "path"), "")
       let part_name = j_str(j_get(args, "part"), "")
       let view = j_str(j_get(args, "view"), "quad")
+      if preview::parse_view_mode(view).is_none() {
+        return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"unknown view mode `" + view + "`\"}", true))
+      }
       let (w, h) = parse_size_wh(j_str(j_get(args, "size"), "800x600"), 800, 600)
       let z_up = j_bool(j_get(args, "z_up"), false)
       let full_sc = sess.build_scene()
-      let target_sc = if part_name != "" {
+      let (target_sc, is_approx) = if part_name != "" {
         match full_sc.get_part(part_name) {
           Some(p) => {
             let s1 = geom::scene_new()
+            s1.unit_scale = full_sc.unit_scale
             s1.add_part(p)
-            s1
+            (s1, sess.is_part_approximate(part_name))
           }
           None => return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":\"unknown part\"}", true))
         }
       } else {
-        full_sc
+        (full_sc, sess.is_scene_approximate())
       }
-      match write_scene_export(world, target_sc, path, !z_up, sess.is_approximate(), view, w, h) {
+      match write_scene_export(world, target_sc, path, !z_up, is_approx, view, w, h) {
         Ok(n) => return Some(mcp_tool_result(id_json, "{\"ok\":true,\"path\":" + j_escape(path) + ",\"bytes\":" + n.to_string() + "}", false))
         Err(e) => return Some(mcp_tool_result(id_json, "{\"ok\":false,\"error\":" + j_escape(e) + "}", true))
       }

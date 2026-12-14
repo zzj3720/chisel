@@ -36,7 +36,12 @@ struct Snapshot {
   part_order : Array[String]
   part_hidden : Map[String, Bool]
   part_pivots : Map[String, geom::Vec3]
+  part_approx : Map[String, Bool]
   approximate : Bool
+  unit_scale : Double
+  needs_simplify : Bool
+  checkpoint_keys : Array[String]
+  checkpoint_vals : Array[Snapshot]
 }
 
 pub struct Session {
@@ -44,10 +49,13 @@ pub struct Session {
   mut part_order : Array[String]
   mut part_hidden : Map[String, Bool]
   mut part_pivots : Map[String, geom::Vec3]
+  mut part_approx : Map[String, Bool]
   mut approximate : Bool
+  mut unit_scale : Double
   mut needs_simplify : Bool
+  mut stmt_approx : Bool
   undo_stack : Array[Snapshot]
-  checkpoints : Map[String, Snapshot]
+  mut checkpoints : Map[String, Snapshot]
 }
 
 pub struct EvalOutput {
@@ -63,14 +71,17 @@ pub fn session_new() -> Session {
     part_order: [],
     part_hidden: Map::with_capacity(16),
     part_pivots: Map::with_capacity(16),
+    part_approx: Map::with_capacity(16),
     approximate: false,
+    unit_scale: 1.0,
     needs_simplify: false,
+    stmt_approx: false,
     undo_stack: [],
     checkpoints: Map::with_capacity(8),
   }
 }
 
-fn clone_snapshot(s : Session) -> Snapshot {
+fn clone_snapshot_leaf(s : Session) -> Snapshot {
   let nv : Map[String, Value] = Map::with_capacity(s.vars.length() + 4)
   let ks = s.vars.keys()
   for i in 0..<ks.length() {
@@ -85,11 +96,45 @@ fn clone_snapshot(s : Session) -> Snapshot {
     part_order: s.part_order.copy(),
     part_hidden: s.part_hidden.copy(),
     part_pivots: s.part_pivots.copy(),
+    part_approx: s.part_approx.copy(),
     approximate: s.approximate,
+    unit_scale: s.unit_scale,
+    needs_simplify: s.needs_simplify,
+    checkpoint_keys: [],
+    checkpoint_vals: [],
   }
 }
 
-fn restore_snapshot(s : Session, snap : Snapshot) -> Unit {
+fn clone_snapshot_full(s : Session) -> Snapshot {
+  let base = clone_snapshot_leaf(s)
+  let cks = s.checkpoints.keys()
+  let ck_keys : Array[String] = Array::with_capacity(cks.length())
+  let ck_vals : Array[Snapshot] = Array::with_capacity(cks.length())
+  for i in 0..<cks.length() {
+    let k = cks[i]
+    match s.checkpoints.get(k) {
+      Some(snap) => {
+        ck_keys.push(k)
+        ck_vals.push(snap)
+      }
+      None => ()
+    }
+  }
+  Snapshot::{
+    vars: base.vars,
+    part_order: base.part_order,
+    part_hidden: base.part_hidden,
+    part_pivots: base.part_pivots,
+    part_approx: base.part_approx,
+    approximate: base.approximate,
+    unit_scale: base.unit_scale,
+    needs_simplify: base.needs_simplify,
+    checkpoint_keys: ck_keys,
+    checkpoint_vals: ck_vals,
+  }
+}
+
+fn restore_snapshot(s : Session, snap : Snapshot, restore_cps : Bool) -> Unit {
   let nv : Map[String, Value] = Map::with_capacity(snap.vars.length() + 4)
   let ks = snap.vars.keys()
   for i in 0..<ks.length() {
@@ -103,18 +148,39 @@ fn restore_snapshot(s : Session, snap : Snapshot) -> Unit {
   s.part_order = snap.part_order.copy()
   s.part_hidden = snap.part_hidden.copy()
   s.part_pivots = snap.part_pivots.copy()
+  s.part_approx = snap.part_approx.copy()
   s.approximate = snap.approximate
+  s.unit_scale = snap.unit_scale
+  s.needs_simplify = snap.needs_simplify
+  s.stmt_approx = false
+  if restore_cps {
+    let ncp : Map[String, Snapshot] = Map::with_capacity(snap.checkpoint_keys.length() + 4)
+    for i in 0..<snap.checkpoint_keys.length() {
+      ncp.set(snap.checkpoint_keys[i], snap.checkpoint_vals[i])
+    }
+    s.checkpoints = ncp
+  }
 }
 
 pub fn Session::checkpoint(self : Session, name : String) -> Unit {
-  self.checkpoints.set(name, clone_snapshot(self))
+  self.checkpoints.set(name, clone_snapshot_leaf(self))
+}
+
+fn restore_checkpoint_inplace(self : Session, name : String) -> Result[Unit, String] {
+  match self.checkpoints.get(name) {
+    Some(snap) => {
+      restore_snapshot(self, snap, false)
+      Ok(())
+    }
+    None => Err("unknown checkpoint `" + name + "`")
+  }
 }
 
 pub fn Session::restore(self : Session, name : String) -> Result[Unit, String] {
   match self.checkpoints.get(name) {
     Some(snap) => {
-      self.undo_stack.push(clone_snapshot(self))
-      restore_snapshot(self, snap)
+      self.undo_stack.push(clone_snapshot_leaf(self))
+      restore_snapshot(self, snap, false)
       Ok(())
     }
     None => Err("unknown checkpoint `" + name + "`")
@@ -124,7 +190,7 @@ pub fn Session::restore(self : Session, name : String) -> Result[Unit, String] {
 pub fn Session::undo(self : Session) -> Result[Unit, String] {
   match self.undo_stack.pop() {
     Some(snap) => {
-      restore_snapshot(self, snap)
+      restore_snapshot(self, snap, false)
       Ok(())
     }
     None => Err("nothing to undo")
@@ -132,20 +198,38 @@ pub fn Session::undo(self : Session) -> Result[Unit, String] {
 }
 
 pub fn Session::reset(self : Session) -> Unit {
-  self.undo_stack.push(clone_snapshot(self))
+  self.undo_stack.push(clone_snapshot_leaf(self))
   self.vars = Map::with_capacity(32)
   self.part_order = []
   self.part_hidden = Map::with_capacity(16)
   self.part_pivots = Map::with_capacity(16)
+  self.part_approx = Map::with_capacity(16)
   self.approximate = false
+  self.unit_scale = 1.0
+  self.needs_simplify = false
+  self.stmt_approx = false
 }
 
 pub fn Session::is_approximate(self : Session) -> Bool {
-  self.approximate
+  self.is_scene_approximate()
+}
+
+pub fn Session::is_part_approximate(self : Session, name : String) -> Bool {
+  self.part_approx.get(name).unwrap_or(false)
+}
+
+pub fn Session::is_scene_approximate(self : Session) -> Bool {
+  for i in 0..<self.part_order.length() {
+    let name = self.part_order[i]
+    if self.part_hidden.get(name).unwrap_or(false) { continue }
+    if self.part_approx.get(name).unwrap_or(false) { return true }
+  }
+  false
 }
 
 pub fn Session::build_scene(self : Session) -> geom::Scene {
   let sc = geom::scene_new()
+  sc.unit_scale = self.unit_scale
   for i in 0..<self.part_order.length() {
     let name = self.part_order[i]
     if self.part_hidden.get(name).unwrap_or(false) { continue }
@@ -299,14 +383,16 @@ fn apply_pipe_op(
   if op == "scale" {
     if pos.length() == 1 {
       let s = as_num(pos[0], "scale")?
+      if math_abs(s) < 1e-9 { return Err("scale: zero scale factor creates degenerate mesh") }
       return Ok(geom::op_scale(target, s, s, s))
     } else if pos.length() == 3 {
-      return Ok(geom::op_scale(
-        target,
-        as_num(pos[0], "scale.x")?,
-        as_num(pos[1], "scale.y")?,
-        as_num(pos[2], "scale.z")?,
-      ))
+      let sx = as_num(pos[0], "scale.x")?
+      let sy = as_num(pos[1], "scale.y")?
+      let sz = as_num(pos[2], "scale.z")?
+      if math_abs(sx) < 1e-9 || math_abs(sy) < 1e-9 || math_abs(sz) < 1e-9 {
+        return Err("scale: zero scale factor creates degenerate mesh")
+      }
+      return Ok(geom::op_scale(target, sx, sy, sz))
     }
     return Err("scale expects (s) or (sx, sy, sz)")
   }
@@ -362,20 +448,20 @@ fn apply_pipe_op(
           tools.push(geom::op_move(tool, p.x, p.y, p.z))
         }
         let r = geom::csg_bool_batch(target, tools, bool_op, strict)?
-        if r.approximate { sess.approximate = true }
+        if r.approximate { sess.approximate = true; sess.stmt_approx = true }
         return Ok(r.mesh)
       }
       Some(VTuple(ts)) if ts.length() == 3 => {
         let p = as_vec3(Value::VTuple(ts), op + ".at")?
         let moved = geom::op_move(tool, p.x, p.y, p.z)
         let r = geom::csg_bool(target, moved, bool_op, strict)?
-        if r.approximate { sess.approximate = true }
+        if r.approximate { sess.approximate = true; sess.stmt_approx = true }
         return Ok(r.mesh)
       }
       Some(_) => return Err(op + ".at must be a 3D tuple or list of 3D tuples")
       None => {
         let (m, approx) = geom::csg_bool_fast(target, tool, bool_op, strict)?
-        if approx { sess.approximate = true }
+        if approx { sess.approximate = true; sess.stmt_approx = true }
         sess.needs_simplify = true
         return Ok(m)
       }
@@ -665,6 +751,9 @@ fn eval_builtin_call(
     }
     let h = as_num(pos[1], "extrude.h")?
     if h <= 0.0 { return Err("extrude: height must be non-zero positive") }
+    if !geom::polygon_2d_is_valid_simple(pts) {
+      return Err("extrude: polygon must be simple (non-self-intersecting) with positive area")
+    }
     return Ok(Value::VMesh(apply_prim_placement(geom::prim_extrude(pts, h), args)?))
   }
   if name == "revolve" {
@@ -684,6 +773,14 @@ fn eval_builtin_call(
     return Ok(Value::VMesh(apply_prim_placement(geom::prim_revolve(pts, segs), args)?))
   }
   if name == "units" {
+    if pos.length() < 1 { return Err("units expects (\"m\"|\"cm\"|\"mm\"|\"in\"|\"ft\")") }
+    let u = as_str(pos[0], "units")?
+    if u == "m" || u == "meter" || u == "meters" { sess.unit_scale = 1.0 }
+    else if u == "cm" { sess.unit_scale = 0.01 }
+    else if u == "mm" { sess.unit_scale = 0.001 }
+    else if u == "in" || u == "inch" || u == "inches" { sess.unit_scale = 0.0254 }
+    else if u == "ft" || u == "foot" || u == "feet" { sess.unit_scale = 0.3048 }
+    else { return Err("unknown unit `" + u + "` (expected m, cm, mm, in, or ft)") }
     return Ok(Value::VUnit)
   }
   if name == "checkpoint" {
@@ -693,7 +790,7 @@ fn eval_builtin_call(
   }
   if name == "rollback" || name == "restore" {
     let tag = if pos.length() >= 1 { as_str(pos[0], "rollback")? } else { "default" }
-    sess.restore(tag)?
+    restore_checkpoint_inplace(sess, tag)?
     return Ok(Value::VUnit)
   }
   if name == "range" {
@@ -988,7 +1085,7 @@ fn eval_expr(
               ci = ci - 1
             }
             let r = geom::csg_bool_batch(target, tools, bool_op, strict)?
-            if r.approximate { sess.approximate = true }
+            if r.approximate { sess.approximate = true; sess.stmt_approx = true }
             return Ok(Value::VMesh(r.mesh))
           }
         }
@@ -1014,18 +1111,18 @@ fn register_part_name(sess : Session, name : String) -> Unit {
 /// On any error (including strict non-watertight boolean), rolls back session state completely!
 pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[EvalOutput, String] {
   let stmts = parse(src)?
-  let before = clone_snapshot(self)
+  let before = clone_snapshot_full(self)
   let queries : Array[String] = []
   let updated : Array[String] = []
   let mut i = 0
   while i < stmts.length() {
+    self.stmt_approx = false
     // Coalesce consecutive `x = x | cut(...)` / `x = x | add(...)` statements into one spatial batch!
     let mut coalesced = false
     match stmts[i] {
       SAssign(name, EPipe(EIdent(lhs_id), op, raw_args)) if lhs_id == name => {
         match norm_bool_op(op) {
           Some(bool_op) => {
-            // Check how many consecutive statements apply the same boolean op to `name` without referencing `name` in tools
             let mut end_i = i
             while end_i < stmts.length() {
               match stmts[end_i] {
@@ -1068,8 +1165,13 @@ pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[Eval
                     Ok(_) => {
                       match geom::csg_bool_batch(target, tools, bool_op, strict) {
                         Ok(r) => {
-                          if r.approximate { self.approximate = true }
+                          if r.approximate {
+                            self.approximate = true
+                            self.stmt_approx = true
+                          }
                           self.vars.set(name, Value::VMesh(r.mesh))
+                          let prev_a = self.part_approx.get(name).unwrap_or(false)
+                          self.part_approx.set(name, prev_a || self.stmt_approx)
                           if !name.starts_with("_") {
                             register_part_name(self, name)
                             self.part_hidden.set(name, false)
@@ -1087,7 +1189,7 @@ pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[Eval
               match step_res {
                 Ok(_) => { i = end_i }
                 Err(e) => {
-                  restore_snapshot(self, before)
+                  restore_snapshot(self, before, true)
                   return Err(e)
                 }
               }
@@ -1108,7 +1210,19 @@ pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[Eval
             self.vars.set(name, v)
             match v {
               VMesh(_) => {
-                // Names starting with `_` are private helper geometry, excluded from exported scene parts
+                // Propagate approximate status only if this expression used an approximate boolean or derived from an approximate part
+                let mut inherited = self.stmt_approx
+                if !inherited {
+                  let ap_keys = self.part_approx.keys()
+                  for ak in 0..<ap_keys.length() {
+                    let pn = ap_keys[ak]
+                    if self.part_approx.get(pn).unwrap_or(false) && expr_uses_ident(expr, pn) {
+                      inherited = true
+                      break
+                    }
+                  }
+                }
+                self.part_approx.set(name, inherited)
                 if !name.starts_with("_") {
                   register_part_name(self, name)
                   self.part_hidden.set(name, false)
@@ -1130,6 +1244,7 @@ pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[Eval
         match eval_expr(self, expr, strict, queries, pending_pivot) {
           Ok(VMesh(m)) => {
             self.vars.set("part", Value::VMesh(m))
+            self.part_approx.set("part", self.stmt_approx)
             register_part_name(self, "part")
             self.part_hidden.set("part", false)
             match pending_pivot[0] {
@@ -1147,31 +1262,47 @@ pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[Eval
     match step_res {
       Ok(_) => ()
       Err(e) => {
-        restore_snapshot(self, before)
+        restore_snapshot(self, before, true)
         return Err(e)
       }
     }
     i = i + 1
   }
-  self.undo_stack.push(before)
-  // Finalize (compact + exact Link-Condition coplanar simplification) updated visible parts ONCE after chained CSG ops
-  if self.needs_simplify {
-    let seen_fin : Map[String, Bool] = Map::with_capacity(updated.length() + 4)
-    for i in 0..<updated.length() {
-      let pname = updated[i]
-      if seen_fin.get(pname).unwrap_or(false) { continue }
-      seen_fin.set(pname, true)
-      match self.vars.get(pname) {
-        Some(VMesh(m)) => {
-          let clean = geom::mesh_simplify_coplanar(m.compact_unused_verts())
+  // Finalize (compact + exact Link-Condition coplanar simplification) & STRICT solid validation BEFORE committing!
+  let seen_fin : Map[String, Bool] = Map::with_capacity(updated.length() + 4)
+  for ui in 0..<updated.length() {
+    let pname = updated[ui]
+    if seen_fin.get(pname).unwrap_or(false) { continue }
+    seen_fin.set(pname, true)
+    match self.vars.get(pname) {
+      Some(VMesh(m0)) => {
+        let m = if self.needs_simplify {
+          let clean = geom::mesh_simplify_coplanar(m0.compact_unused_verts())
           self.vars.set(pname, Value::VMesh(clean))
+          clean
+        } else {
+          m0
         }
-        _ => ()
+        if strict {
+          if m.tri_count() == 0 {
+            restore_snapshot(self, before, true)
+            return Err("CHISEL_EMPTY_SOLID: part `" + pname + "` has 0 triangles (empty result in strict mode)")
+          }
+          let st = m.audit_topology()
+          if !st.is_watertight || !st.is_positive_volume || st.degenerate_tris > 0 {
+            restore_snapshot(self, before, true)
+            return Err("CHISEL_INVALID_SOLID: part `" + pname + "` failed strict manifold/volume check (boundary=" +
+              st.boundary_edges.to_string() + ", non_manifold=" + st.non_manifold_edges.to_string() +
+              ", degen=" + st.degenerate_tris.to_string() + ", vol=" + inspect::fmt_num(st.signed_volume) + ")")
+          }
+        }
       }
+      _ => ()
     }
-    self.needs_simplify = false
   }
-  Ok(EvalOutput::{ ok: true, queries, parts_updated: updated, approximate: self.approximate })
+  self.needs_simplify = false
+  self.undo_stack.push(before)
+  Ok(EvalOutput::{ ok: true, queries, parts_updated: updated, approximate: self.is_scene_approximate() })
 }
 
 pub fn dsl_spec_text() -> String {

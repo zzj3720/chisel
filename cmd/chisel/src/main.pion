@@ -178,12 +178,20 @@ fn main(world : World) -> Unit {
       }
     }
     let sc = sess.build_scene()
+    if preview::parse_view_mode(view).is_none() {
+      io_eprintln(world, "error: unknown view mode `" + view + "` (expected quad, iso, front, back, right, left, or top)")
+      panic("invalid view mode")
+    }
     let (w, h) = parse_size_wh(size_s, 800, 600)
     if render_out != "" {
       outs.push(render_out)
     }
     if col_out != "" {
       outs.push(col_out)
+    }
+    if strict && outs.length() > 0 && sc.parts.length() == 0 {
+      io_eprintln(world, "error: CHISEL_EMPTY_SCENE: no visible parts to export in strict mode")
+      panic("empty scene")
     }
     let exported_log : Array[String] = []
     for k in 0..<outs.length() {

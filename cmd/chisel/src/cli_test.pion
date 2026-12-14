@@ -14,19 +14,20 @@ test "json parser handles nested objects, arrays, escapes, and numbers" {
   debug_assert(j_str(j_get(args, "code"), "").contains("\n"), "escaped newline decoded")
 }
 
-// Ported from sculta/tests/glb-groups.tear.ts & strict-boolean.tear.ts
-test "ported(sculta): glb preserves multi-part named nodes, explicit pivots, and boolean_approximate extras" {
+// Adapted from sculta/tests/glb-groups.tear.ts & units("mm") scaling + per-part approximate isolation
+test "adapted(sculta): glb preserves named root nodes, Y-up pivots, units(mm) meter scaling, and approximate metadata" {
   let sess = dsl::session_new()
   let _ = match sess.eval(
-    #|base = box(2, 2, 0.4, z0=0) | mat("base_mat", color=(0.3, 0.35, 0.4), metallic=0.8, roughness=0.3)
-    #|cap = cyl(0.6, 0.5) | on(base) | pivot(0, 0, 0.4)
-    #|_helper = box(0.2, 0.2, 0.2)
+    #|units("mm")
+    #|base = box(120, 80, 10, z0=0) | mat("base_mat", color=(0.3, 0.35, 0.4), metallic=0.8, roughness=0.3)
+    #|cap = cyl(20, 15) | on(base) | pivot(0, 0, 10)
+    #|_helper = box(5, 5, 5)
   , true) { Ok(r) => r, Err(e) => panic("eval failed: " + e) }
   let sc = sess.build_scene()
   debug_assert(sc.parts.length() == 2, "private _helper excluded, 2 visible parts")
-  let glb_exact = export::export_scene_glb(sc, true, 35.0, false)
+  debug_assert(math_abs(sc.unit_scale - 0.001) < 1e-9, "units(mm) sets unit_scale=0.001")
+  let glb_exact = export::export_scene_glb(sc, true, 35.0, sess.is_part_approximate("base"))
   let glb_approx = export::export_scene_glb(sc, true, 35.0, true)
-  // Extract JSON chunk from GLB (header=12 bytes, chunk0 len=4 bytes, chunk0 type=4 bytes)
   let extract_json = fn(b : Bytes) -> String {
     let jlen = (b[12].to_int() & 0xFF) |
       ((b[13].to_int() & 0xFF) << 8) |
@@ -39,28 +40,32 @@ test "ported(sculta): glb preserves multi-part named nodes, explicit pivots, and
   debug_assert(j_exact.contains("\"name\":\"base\""), "base node named in GLB")
   debug_assert(j_exact.contains("\"name\":\"cap\""), "cap node named in GLB")
   debug_assert(!j_exact.contains("_helper"), "private _helper not in GLB")
-  debug_assert(j_exact.contains("\"translation\":[0,0.4,0]"), "Z-up pivot(0,0,0.4) converted to Y-up translation [0,0.4,0]")
-  debug_assert(j_exact.contains("\"boolean_approximate\":false"), "exact GLB marks boolean_approximate=false")
+  // 10mm pivot in Z-up -> 0.01m in glTF Y-up!
+  debug_assert(j_exact.contains("\"translation\":[0,0.01,0]"), "units(mm) pivot(0,0,10) exported as Y-up [0,0.01,0] m")
+  debug_assert(j_exact.contains("\"max\":[0.06,0.005,0.04]"), "120x80x10 mm box exported in meters")
+  debug_assert(j_exact.contains("\"boolean_approximate\":false"), "exact part marks boolean_approximate=false")
   debug_assert(j_approx.contains("\"boolean_approximate\":true"), "approximate GLB marks boolean_approximate=true")
 }
 
-// Ported from sculta/tests/preview-pixels.tear.ts
-test "ported(sculta): quad preview PNG produces valid non-blank studio render" {
+// Adapted from sculta/tests/preview-pixels.tear.ts (verifies rendered scene differs from blank background)
+test "adapted(sculta): quad preview PNG renders non-blank shaded model distinct from empty scene" {
+  let empty_png = preview::render_scene_png(geom::scene_new(), preview::ViewMode::Quad, 256, 256)
   let sess = dsl::session_new()
   let _ = match sess.eval(
     #|p = box(2, 1.5, 0.8) | bevel(vertical, 0.15, segs=2) | cut(cyl(0.35, 2.0, segs=24))
   , true) { Ok(r) => r, Err(e) => panic("eval failed: " + e) }
-  let png = preview::render_scene_png(sess.build_scene(), preview::ViewMode::Quad, 256, 256)
-  debug_assert(png.length() > 1500, "non-trivial compressed quad PNG > 1.5KB")
-  // Verify 8-byte PNG signature & IHDR dimensions (256x256)
-  debug_assert(png[0].to_int() == 137 && png[1].to_int() == 80 && png[2].to_int() == 78 && png[3].to_int() == 71, "PNG magic")
-  let w = ((png[16].to_int() & 0xFF) << 24) | ((png[17].to_int() & 0xFF) << 16) | ((png[18].to_int() & 0xFF) << 8) | (png[19].to_int() & 0xFF)
-  let h = ((png[20].to_int() & 0xFF) << 24) | ((png[21].to_int() & 0xFF) << 16) | ((png[22].to_int() & 0xFF) << 8) | (png[23].to_int() & 0xFF)
+  let model_png = preview::render_scene_png(sess.build_scene(), preview::ViewMode::Quad, 256, 256)
+  debug_assert(model_png.length() > empty_png.length() + 1000, "model quad PNG has substantially more entropy than blank studio")
+  // Verify full 8-byte PNG signature & IHDR dimensions (256x256)
+  let magic : Array[Int] = [137, 80, 78, 71, 13, 10, 26, 10]
+  for i in 0..<8 { debug_assert(model_png[i].to_int() == magic[i], "PNG magic byte") }
+  let w = ((model_png[16].to_int() & 0xFF) << 24) | ((model_png[17].to_int() & 0xFF) << 16) | ((model_png[18].to_int() & 0xFF) << 8) | (model_png[19].to_int() & 0xFF)
+  let h = ((model_png[20].to_int() & 0xFF) << 24) | ((model_png[21].to_int() & 0xFF) << 16) | ((model_png[22].to_int() & 0xFF) << 8) | (model_png[23].to_int() & 0xFF)
   debug_assert(w == 256 && h == 256, "IHDR width=256 height=256")
 }
 
-// Ported from sculta/tests/mcp-export.tear.ts (protocol & tools parity)
-test "ported(sculta): MCP server JSON-RPC tools/list exposes 4 compact tools and valid schemas" {
+// Chisel CLI/MCP smoke test: verifies JSON-RPC schema & view mode rejection
+test "chisel: MCP tool schemas valid and parse_view_mode rejects invalid views" {
   let raw = mcp_tools_list_json()
   let parsed = match json_parse(raw) {
     Ok(v) => v
@@ -76,4 +81,6 @@ test "ported(sculta): MCP server JSON-RPC tools/list exposes 4 compact tools and
     }
     _ => panic("tools array missing")
   }
+  debug_assert(preview::parse_view_mode("sideways").is_none(), "invalid view mode rejected")
+  debug_assert(preview::parse_view_mode("quad").is_some(), "quad view accepted")
 }

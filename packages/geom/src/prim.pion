@@ -297,6 +297,58 @@ pub fn polygon_signed_area_2d(pts : Array[Vec2]) -> Double {
   a * 0.5
 }
 
+fn segs_intersect_2d_strict_or_touch(a0 : Vec2, a1 : Vec2, b0 : Vec2, b1 : Vec2) -> Bool {
+  let d1 = a1.sub(a0)
+  let d2 = b1.sub(b0)
+  let den = d1.cross(d2)
+  let diff = b0.sub(a0)
+  if math_abs(den) < 1e-12 {
+    // Collinear overlap check
+    if math_abs(diff.cross(d1)) > 1e-9 { return false }
+    let l2 = d1.len_sq()
+    if l2 < 1e-18 { return false }
+    let t0 = b0.sub(a0).dot(d1) / l2
+    let t1 = b1.sub(a0).dot(d1) / l2
+    let lo = min_d(t0, t1)
+    let hi = max_d(t0, t1)
+    return hi > 1e-7 && lo < 1.0 - 1e-7
+  }
+  let t = diff.cross(d2) / den
+  let u = diff.cross(d1) / den
+  t >= -1e-7 && t <= 1.0 + 1e-7 && u >= -1e-7 && u <= 1.0 + 1e-7
+}
+
+/// Validate that a 2D polygon is simple (non-self-intersecting) with strictly positive area.
+pub fn polygon_2d_is_valid_simple(raw_pts : Array[Vec2]) -> Bool {
+  if raw_pts.length() < 3 { return false }
+  let pts : Array[Vec2] = Array::with_capacity(raw_pts.length())
+  for i in 0..<raw_pts.length() {
+    let p = raw_pts[i]
+    if pts.length() == 0 || p.sub(pts[pts.length() - 1]).len_sq() > 1e-16 {
+      pts.push(p)
+    }
+  }
+  if pts.length() >= 2 && pts[0].sub(pts[pts.length() - 1]).len_sq() <= 1e-16 {
+    let _ = pts.pop()
+  }
+  let n = pts.length()
+  if n < 3 { return false }
+  if math_abs(polygon_signed_area_2d(pts)) <= 1e-12 { return false }
+  for i in 0..<n {
+    let a0 = pts[i]
+    let a1 = pts[(i + 1) % n]
+    for j in (i + 2)..<n {
+      if i == 0 && j == n - 1 { continue }
+      let b0 = pts[j]
+      let b1 = pts[(j + 1) % n]
+      if segs_intersect_2d_strict_or_touch(a0, a1, b0, b1) {
+        return false
+      }
+    }
+  }
+  true
+}
+
 /// Extrude an arbitrary simple 2D polygon along Z centered at origin [-h/2, +h/2].
 pub fn prim_extrude(raw_pts : Array[Vec2], height : Double) -> Mesh {
   let m = mesh_new()

@@ -119,15 +119,17 @@ pub fn export_scene_glb(
   let nodes : Array[GlbNode] = []
   let mut total_tris = 0
 
+  let us = if scene.unit_scale > 1e-12 { scene.unit_scale } else { 1.0 }
   for pi in 0..<scene.parts.length() {
     let part = scene.parts[pi]
     if !part.visible || part.mesh.tri_count() == 0 {
       continue
     }
     total_tris = total_tris + part.mesh.tri_count()
-    // Shift vertices by -pivot so each node carries its true local pivot translation!
+    // Shift vertices by -pivot so each node carries its true local pivot translation, then apply unit_scale!
     let piv = part.pivot
-    let local_mesh = geom::op_move(part.mesh, -piv.x, -piv.y, -piv.z)
+    let local_raw = geom::op_move(part.mesh, -piv.x, -piv.y, -piv.z)
+    let local_mesh = if math_abs(us - 1.0) > 1e-12 { geom::op_scale(local_raw, us, us, us) } else { local_raw }
     let rm = geom::build_render_mesh(local_mesh, crease_deg, to_yup)
     let nv = rm.px.length()
     if nv == 0 || rm.mat_ranges.length() == 0 {
@@ -243,7 +245,8 @@ pub fn export_scene_glb(
 
     let mesh_idx = meshes.length()
     meshes.push(GlbMesh::{ name: part.name, prims })
-    let piv_out = if to_yup { piv.zup_to_yup() } else { piv }
+    let piv_scaled = piv.scale(us)
+    let piv_out = if to_yup { piv_scaled.zup_to_yup() } else { piv_scaled }
     nodes.push(GlbNode::{
       name: part.name,
       mesh_idx,

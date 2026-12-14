@@ -27,23 +27,27 @@ test "ported(sculta): half-bevel exact half-edge rounding fits without clamping"
   debug_assert(st1.signed_volume > 31200.0 && st1.signed_volume < 32200.0, "half-bevel plate volume matches stadium")
 
   let sess2 = session_new()
-  let _ = match sess2.eval("p = box(6, 6, 2) | bevel(vertical, 3, segs=4)", true) {
+  let _ = match sess2.eval("p = box(6, 6, 2) | bevel(vertical, 3, segs=8)", true) {
     Ok(r) => r
     Err(e) => panic("half-bevel square failed: " + e)
   }
-  let st2 = sess2.build_scene().parts[0].mesh.audit_topology()
+  let m2 = sess2.build_scene().parts[0].mesh
+  let st2 = m2.audit_topology()
   debug_assert(st2.is_watertight, "half-bevel square watertight")
-  // 6x6 rounded by r=3 => cylinder of r=3, h=2 => vol ~ pi*9*2 ~ 56.55
-  debug_assert(st2.signed_volume > 54.0 && st2.signed_volume < 59.0, "half-bevel square approaches cylinder vol")
+  // Exact r=3.0 rounding with zero +/-0.003 flat strip: 32-gon cylinder has 64 verts & 124 tris
+  debug_assert(st2.vert_count == 64 && st2.tri_count == 124, "exact full-round half-bevel has no flat clamping strip")
+  debug_assert(math_abs(st2.signed_volume - 56.1838) < 0.05, "half-bevel square matches exact 32-seg cylinder vol")
 }
 
 // Ported from sculta/tests/rim-features.tear.ts
-test "ported(sculta): rim bevels (top_rim and bottom_rim) after translation" {
+test "ported(sculta): rim bevels (top_rim and bottom_rim) after translation + multi-segment fillets" {
   let sess = session_new()
   let code =
     #|base = box(60, 40, 6) | move(3, 1, 2)
     #|p1 = base | bevel(width=1.5, edges="top_rim", segs=1)
     #|p2 = base | bevel(width=1.5, edges="bottom_rim", segs=1)
+    #|p3 = base | bevel(width=1.5, edges="top_rim", segs=2)
+    #|p4 = base | bevel(width=1.5, edges="top_rim", segs=3)
   let _ = match sess.eval(code, true) {
     Ok(r) => r
     Err(e) => panic("rim bevel failed: " + e)
@@ -51,8 +55,13 @@ test "ported(sculta): rim bevels (top_rim and bottom_rim) after translation" {
   let sc = sess.build_scene()
   let p1 = sc.get_part("p1").unwrap_or(geom::part_new("none", geom::mesh_new()))
   let p2 = sc.get_part("p2").unwrap_or(geom::part_new("none", geom::mesh_new()))
+  let p3 = sc.get_part("p3").unwrap_or(geom::part_new("none", geom::mesh_new()))
+  let p4 = sc.get_part("p4").unwrap_or(geom::part_new("none", geom::mesh_new()))
   debug_assert(p1.mesh.audit_topology().is_watertight, "top_rim watertight")
   debug_assert(p2.mesh.audit_topology().is_watertight, "bottom_rim watertight")
+  debug_assert(p3.mesh.audit_topology().is_watertight, "top_rim segs=2 watertight")
+  debug_assert(p4.mesh.audit_topology().is_watertight, "top_rim segs=3 watertight")
+  debug_assert(p4.mesh.tri_count() > p3.mesh.tri_count() && p3.mesh.tri_count() > p1.mesh.tri_count(), "top_rim multi-seg adds fillet strips")
   debug_assert(math_abs(p1.mesh.signed_volume() - p2.mesh.signed_volume()) < 1e-4, "top_rim and bottom_rim symmetric volumes")
 }
 
@@ -96,8 +105,21 @@ test "ported(sculta): solid validation rejects degenerate torus and zero-height 
     Ok(_) => panic("zero-height extrude must be rejected")
     Err(e) => debug_assert(e.contains("non-zero"), "extrude diagnostic")
   }
+  // Self-intersecting bowtie polygon, zero scale, and empty disjoint intersection must all fail & rollback in strict mode
+  match sess.eval("p = extrude([(0,0),(1,1),(1,0),(0,1)], 1)", true) {
+    Ok(_) => panic("self-intersecting extrude must be rejected")
+    Err(_) => ()
+  }
+  match sess.eval("p = box(1) | scale(0, 1, 1)", true) {
+    Ok(_) => panic("zero scale must be rejected")
+    Err(_) => ()
+  }
+  match sess.eval("p = box(1) | intersect(box(1, at=(5,0,0)))", true) {
+    Ok(_) => panic("empty disjoint intersect must be rejected in strict mode")
+    Err(_) => ()
+  }
   let p_after_ext = sess.build_scene().parts[0].mesh.audit_topology()
-  debug_assert(math_abs(p_after_ext.signed_volume - 1.0) < 1e-6, "rollback preserved box after extrude error")
+  debug_assert(math_abs(p_after_ext.signed_volume - 1.0) < 1e-6, "rollback preserved box after invalid solids")
 }
 
 // Ported from sculta/tests/revolve-profile.tear.ts
@@ -107,6 +129,7 @@ test "ported(sculta): revolve open profiles and closed rings (CW/CCW, z=0 and z=
     "[(0.6,0),(0.6,1.4),(0.48,1.4),(0.48,0.14)]",
     "[(0,0),(1,0),(1,2)]",
     "[(30,0),(30,5),(14,5),(14,35),(30,35),(30,40)]",
+    "[(5,10000000),(10,10000000),(10,10000005),(5,10000005)]",
   ]
   for i in 0..<profiles.length() {
     let sess = session_new()
@@ -136,30 +159,34 @@ test "ported(sculta): revolve open profiles and closed rings (CW/CCW, z=0 and z=
     let st = sess.build_scene().parts[0].mesh.audit_topology()
     debug_assert(st.is_watertight, "ring watertight")
     debug_assert(st.genus == 1, "closed ring genus=1")
-    debug_assert(math_abs(st.signed_volume - expected_ring_vol) < 1e-2, "ring volume exact at z=1e7")
+    debug_assert(math_abs(st.signed_volume - expected_ring_vol) < 1e-4, "ring volume exact (<1e-4) at z=0 and z=1e7")
   }
 }
 
-// Ported from sculta/tests/near-contact.tear.ts
-test "ported(sculta): near-contact union preserves thin 1e-5 overlap volume" {
-  let sess = session_new()
-  // Two 2x2x2 boxes: second shifted by 1.99999 -> overlap of 1e-5 => vol = 8 + 4 * 1.99999 = 15.99996
-  let code =
-    #|a = box(2, 2, 2)
-    #|b = box(2, 2, 2) | move(1.99999, 0, 0)
-    #|joined = a | add(b)
-  let _ = match sess.eval(code, true) {
+// Ported from sculta/tests/near-contact.tear.ts (exact +/-1e-6 sweep, < 1e-9 volume error!)
+test "ported(sculta): near-contact union preserves exact 1e-6 overlap, flush, and 1e-6 gap" {
+  // 1. Overlap by 1e-6 => vol = 16.0 - 4.0 * 1e-6 = 15.999996
+  let s1 = session_new()
+  let _ = match s1.eval("a = box(2, 2, 2)\nb = box(2, 2, 2) | move(1.999999, 0, 0)\njoined = a | add(b)", true) {
     Ok(r) => r
-    Err(e) => panic("near-contact union failed: " + e)
+    Err(e) => panic("near-contact 1e-6 overlap failed: " + e)
   }
-  let j = sess.build_scene().get_part("joined").unwrap_or(geom::part_new("none", geom::mesh_new()))
-  let st = j.mesh.audit_topology()
-  debug_assert(st.is_watertight, "near-contact union watertight")
-  debug_assert(math_abs(st.signed_volume - 15.99996) < 1e-4, "near-contact thin overlap volume preserved")
+  let st1 = s1.build_scene().get_part("joined").unwrap_or(geom::part_new("none", geom::mesh_new())).mesh.audit_topology()
+  debug_assert(st1.is_watertight, "near-contact 1e-6 overlap watertight")
+  debug_assert(math_abs(st1.signed_volume - 15.999996) < 1e-9, "near-contact 1e-6 overlap volume exact (<1e-9)")
+
+  // 2. Exact flush (dx=2.0) and separated by 1e-6 (dx=2.000001) => vol = 16.0
+  let s2 = session_new()
+  let _ = match s2.eval("joined = box(2, 2, 2) | add(box(2, 2, 2) | move(2.000001, 0, 0))", true) {
+    Ok(r) => r
+    Err(e) => panic("near-contact 1e-6 gap failed: " + e)
+  }
+  let st2 = s2.build_scene().get_part("joined").unwrap_or(geom::part_new("none", geom::mesh_new())).mesh.audit_topology()
+  debug_assert(st2.is_watertight && math_abs(st2.signed_volume - 16.0) < 1e-9, "near-contact 1e-6 gap exact")
 }
 
-// Ported from sculta/tests/undo.tear.ts
-test "ported(sculta): checkpoint and rollback parity between DSL and Session API" {
+// Ported from sculta/tests/undo.tear.ts (single + double undo parity AND failed eval checkpoint non-leak!)
+test "ported(sculta): checkpoint, double-undo parity, and failed-eval checkpoint rollback" {
   let s_dsl = session_new()
   let s_api = session_new()
   s_dsl.checkpoint("empty")
@@ -170,30 +197,48 @@ test "ported(sculta): checkpoint and rollback parity between DSL and Session API
   let _ = match s_api.restore("empty") { Ok(_) => (), Err(e) => panic(e) }
   debug_assert(s_dsl.build_scene().parts.length() == 0, "dsl rollback cleared part")
   debug_assert(s_api.build_scene().parts.length() == 0, "api restore cleared part")
+  // First undo restores p in both
   let _ = match s_dsl.undo() { Ok(_) => (), Err(e) => panic(e) }
   let _ = match s_api.undo() { Ok(_) => (), Err(e) => panic(e) }
-  debug_assert(s_dsl.build_scene().parts.length() == 1, "dsl undo restored part")
-  debug_assert(s_api.build_scene().parts.length() == 1, "api undo restored part")
+  debug_assert(s_dsl.build_scene().parts.length() == 1, "dsl undo 1 restored part")
+  debug_assert(s_api.build_scene().parts.length() == 1, "api undo 1 restored part")
+  // Second undo clears p in BOTH (no double-push bug!)
+  let _ = match s_dsl.undo() { Ok(_) => (), Err(e) => panic(e) }
+  let _ = match s_api.undo() { Ok(_) => (), Err(e) => panic(e) }
+  debug_assert(s_dsl.build_scene().parts.length() == 0, "dsl undo 2 cleared part (exact parity)")
+  debug_assert(s_api.build_scene().parts.length() == 0, "api undo 2 cleared part")
+
+  // Failed eval must NOT leak checkpoint("leak")
+  match s_dsl.eval("tmp = box(1)\ncheckpoint(\"leak\")\nbad = torus(1, 1)", true) {
+    Ok(_) => panic("bad torus must fail")
+    Err(_) => ()
+  }
+  match s_dsl.restore("leak") {
+    Ok(_) => panic("failed eval leaked checkpoint `leak`!")
+    Err(_) => ()
+  }
 }
 
-// Ported from sculta/tests/native/contact-tolerance.tear.ts
-test "ported(sculta): contact tolerance distinguishes 0.001 gap as NEAR_GAP" {
+// Ported from sculta/tests/native/contact-tolerance.tear.ts + penetration depth checks
+test "ported(sculta): contact tolerance distinguishes 0.001 penetration, flush contact, and 0.001 NEAR_GAP" {
   let sess = session_new()
   let code =
     #|a = box(1, 1, 1)
-    #|b = box(1, 1, 1) | move(1.001, 0, 0)
-    #|c = box(1, 1, 1) | move(50, 0, 0)
+    #|b_gap = box(1, 1, 1) | move(1.001, 0, 0)
+    #|b_flush = box(1, 1, 1) | move(1.0, 0, 0)
+    #|b_pen = box(1, 1, 1) | move(0.999, 0, 0)
+    #|b_deep = box(1, 1, 1) | move(0.95, 0, 0)
   let _ = match sess.eval(code, true) { Ok(r) => r, Err(e) => panic(e) }
-  let audit = inspect::audit_scene(sess.build_scene(), 0.005)
-  let mut found_near = false
-  for i in 0..<audit.contacts.length() {
-    let ct = audit.contacts[i]
-    if ct.part_a == "a" && ct.part_b == "b" {
-      debug_assert(ct.kind.to_str() == "NEAR_GAP", "1.001 spacing must be NEAR_GAP")
-      found_near = true
-    }
-  }
-  debug_assert(found_near, "found a<->b contact entry")
+  let sc = sess.build_scene()
+  let ma = sc.get_part("a").unwrap_or(geom::part_new("a", geom::mesh_new())).mesh
+  let c_gap = inspect::analyze_pair_contact("a", ma, "b_gap", sc.get_part("b_gap").unwrap_or(geom::part_new("b", geom::mesh_new())).mesh, 0.005)
+  let c_flush = inspect::analyze_pair_contact("a", ma, "b_flush", sc.get_part("b_flush").unwrap_or(geom::part_new("b", geom::mesh_new())).mesh, 0.005)
+  let c_pen = inspect::analyze_pair_contact("a", ma, "b_pen", sc.get_part("b_pen").unwrap_or(geom::part_new("b", geom::mesh_new())).mesh, 0.005)
+  let c_deep = inspect::analyze_pair_contact("a", ma, "b_deep", sc.get_part("b_deep").unwrap_or(geom::part_new("b", geom::mesh_new())).mesh, 0.005)
+  debug_assert(c_gap.kind.to_str() == "NEAR_GAP" && math_abs(c_gap.clearance - 0.001) < 1e-4, "1.001 -> NEAR_GAP +0.001")
+  debug_assert(c_flush.kind.to_str() == "CONTACT" && math_abs(c_flush.clearance) < 1e-4, "1.000 -> CONTACT 0")
+  debug_assert(c_pen.kind.to_str() == "INTERSECTING" && math_abs(c_pen.clearance + 0.001) < 1e-4, "0.999 -> INTERSECTING -0.001")
+  debug_assert(c_deep.kind.to_str() == "INTERSECTING" && math_abs(c_deep.clearance + 0.05) < 1e-4, "0.95 -> INTERSECTING -0.05")
 }
 
 // Ported from sculta/bench/tasks.py (11 canonical modeling tasks with ground-truth expected_bbox & topology!)
@@ -301,11 +346,11 @@ test "ported(sculta): canonical 3D modeling task suite (flange, l_bracket, pipe_
   debug_assert(m9.audit_topology().is_watertight && m9.audit_topology().genus == 0, "pedestal_bowl watertight")
   assert_bbox(m9.bounds(), -1.0, -1.0, 0.0, 1.0, 1.0, 1.3, 1e-3, "pedestal_bowl")
 
-  // 10. arched_bridge
+  // 10. arched_bridge (exact 2-segment top_rim fillet matching sculta/bench/tasks.py:375)
   let s10 = session_new()
   let _ = match s10.eval(
     #|p = box(4.0, 1.2, 1.6, z0=0.0)
-    #|  | bevel(top_rim, 0.1, segs=1)
+    #|  | bevel(top_rim, 0.1, segs=2)
     #|  | cut(cyl(1.1, 2.0, segs=48, axis=y))
   , true) { Ok(r) => r, Err(e) => panic("arched_bridge: " + e) }
   let m10 = s10.build_scene().parts[0].mesh
@@ -377,4 +422,25 @@ test "ported(sculta): coplanar simplification hits optimal triangle counts with 
   debug_assert(st2.is_watertight && st2.genus == 25, "25-hole grid watertight g=25")
   // 25x16-seg holes optimal lower bound is 1712 tris; verify simplification keeps overhead minimal (< 15%)
   debug_assert(st2.tri_count <= 1960, "25-hole grid simplified near optimal 1712 tris (got " + st2.tri_count.to_string() + ")")
+}
+
+// End-to-end strict regression test for the flagship vault_lock multi-part CNC example (guards against CSG +X slab regressions)
+test "regression: flagship vault_lock multi-part assembly passes strict mode with zero contact penetration" {
+  let sess = session_new()
+  let code =
+    #|_bolt_slot = box(1.2, 0.44, 0.44) | move(0.9, 0.0, 0.05)
+    #|_dial_pocket = cyl(0.56, 0.22, segs=32) | move(-0.25, 0.0, 0.41)
+    #|housing = box(2.4, 1.6, 0.8)
+    #|  | bevel(vertical, 0.16, segs=3)
+    #|  | cut(_bolt_slot)
+    #|  | cut(_dial_pocket)
+    #|  | cut(cyl(0.08, 1.2, segs=16), at=[(-0.98, -0.58, 0), (-0.98, 0.58, 0), (0.98, -0.58, 0), (0.98, 0.58, 0)])
+    #|deadbolt = box(1.1, 0.38, 0.38) | bevel(all, 0.04) | move(1.05, 0.0, 0.05) | pivot(0.5, 0.0, 0.05)
+    #|_dial_base = revolve([(0.0, 0.0), (0.50, 0.0), (0.50, 0.14), (0.44, 0.24), (0.28, 0.24), (0.24, 0.32), (0.0, 0.32)], segs=32)
+    #|_grip_ring = box(0.06, 0.05, 0.12) | move(0.0, 0.0, 0.07) | pattern_radial(12, radius=0.49)
+    #|dial = _dial_base | union(_grip_ring) | move(-0.25, 0.0, 0.30) | pivot(-0.25, 0.0, 0.30)
+  let _ = match sess.eval(code, true) { Ok(r) => r, Err(e) => panic("vault_lock failed: " + e) }
+  let audit = inspect::audit_scene(sess.build_scene(), 0.02)
+  debug_assert(audit.ok, "vault_lock scene audit must be 100% clean (zero intersections, all watertight)")
+  debug_assert(audit.parts.length() == 3, "vault_lock 3 visible parts")
 }

@@ -516,7 +516,7 @@ fn triangulate_face_2d(verts : Array[Int], coords : Array[Vec2]) -> Array[(Int, 
       let b = coords[ic]
       let c = coords[in_]
       let area2 = orient2d(a, b, c)
-      if area2 <= 1e-12 {
+      if area2 <= 1e-13 {
         continue
       }
       // Fast AABB rejection for inside-triangle test
@@ -537,7 +537,7 @@ fn triangulate_face_2d(verts : Array[Int], coords : Array[Vec2]) -> Array[(Int, 
         if p.sub(a).len_sq() < 1e-14 || p.sub(b).len_sq() < 1e-14 || p.sub(c).len_sq() < 1e-14 {
           continue
         }
-        if orient2d(a, b, p) >= -1e-11 && orient2d(b, c, p) >= -1e-11 && orient2d(c, a, p) >= -1e-11 {
+        if orient2d(a, b, p) >= -1e-13 && orient2d(b, c, p) >= -1e-13 && orient2d(c, a, p) >= -1e-13 {
           bad = true
           break
         }
@@ -709,13 +709,13 @@ fn split_triangle_pslg(
     let sp1 = proj2d(vp_get(vp, sv), axis, flip)
     match clip_seg_to_tri_2d(sp0, sp1, a2, b2, c2) {
       Some((u0, u1)) => {
-        let id0 = if u0 <= 1e-7 {
+        let id0 = if u0 <= 1e-8 {
           su
         } else {
           let q2 = sp0.add(sp1.sub(sp0).scale(u0))
           vp_intern(vp, lift_to_tri(q2, a2, b2, c2, p0, p1, p2))
         }
-        let id1 = if u1 >= 1.0 - 1e-7 {
+        let id1 = if u1 >= 1.0 - 1e-8 {
           sv
         } else {
           let q2 = sp0.add(sp1.sub(sp0).scale(u1))
@@ -791,9 +791,9 @@ fn split_triangle_pslg(
     for vi in 3..<nv {
       let q = pts2d[vi]
       let d_line = math_abs(ed.cross(q.sub(ep0))) / elen
-      if d_line <= 1e-6 {
+      if d_line <= 3e-7 {
         let t = q.sub(ep0).dot(ed) / elen2
-        if t > 1e-6 && t < 1.0 - 1e-6 {
+        if t > 3e-7 && t < 1.0 - 3e-7 {
           let gid = g_ids[vi]
           match edge_splits.get(ek) {
             Some(arr) => {
@@ -835,9 +835,9 @@ fn split_triangle_pslg(
       let q = pts2d[vi]
       if q.x < bx0 || q.x > bx1 || q.y < by0 || q.y > by1 { continue }
       let dist = math_abs(d.cross(q.sub(pu))) / l
-      if dist <= 1e-6 {
+      if dist <= 3e-7 {
         let t = q.sub(pu).dot(d) / l2
-        if t > 1e-6 && t < 1.0 - 1e-6 {
+        if t > 3e-7 && t < 1.0 - 3e-7 {
           on_v.push(vi)
           on_t.push(t)
         }
@@ -860,7 +860,7 @@ fn split_triangle_pslg(
       let a = on_v[i]
       let b = on_v[i + 1]
       if a == b { continue }
-      if pts2d[a].sub(pts2d[b]).len_sq() < 1e-14 { continue }
+      if pts2d[a].sub(pts2d[b]).len_sq() < 1e-18 { continue }
       let mid = pts2d[a].add(pts2d[b]).scale(0.5)
       if !point_in_tri_2d(mid, a2, b2, c2, 1e-5) { continue }
       let key = if a < b { (a, b) } else { (b, a) }
@@ -1084,7 +1084,7 @@ fn split_triangle_pslg(
       continue
     }
     let area = polygon_signed_area_2d(cycle_p)
-    if area <= 1e-12 {
+    if area <= 1e-15 {
       // Negative area = outer infinite face
       continue
     }
@@ -1229,6 +1229,8 @@ fn classify_tri_against_mesh(
   }
   let n = pb.sub(pa).cross(pc.sub(pa)).norm()
   // Quick AABB check against other mesh bounds
+  // CRITICAL: when use_xray == true, `other_bvh` is a +X ray-slab (its min_x may be > cent.x for points
+  // strictly inside A to the left of A's right wall!), so NEVER reject cent.x < rb.min_x!
   let qbox = Aabb::{
     min_x: cent.x,
     min_y: cent.y,
@@ -1237,25 +1239,36 @@ fn classify_tri_against_mesh(
     max_y: cent.y,
     max_z: cent.z,
   }
-  if !other_bvh.is_empty() && !other_bvh.boxes[0].overlaps(qbox, 1e-5) {
+  if other_bvh.is_empty() {
     return 0
   }
-  // Check coplanar overlap with any triangle of `other`
-  let near : Array[Int] = Array::with_capacity(8)
-  other_bvh.query_aabb(qbox, 1e-5, near)
-  for k in 0..<near.length() {
-    let ot = near[k]
-    let oa = other.vert(other.ti[ot])
-    let ob = other.vert(other.tj[ot])
-    let oc = other.vert(other.tk[ot])
-    let d2 = point_tri_dist_sq(cent, oa, ob, oc)
-    if d2 <= 1e-10 {
-      let on = ob.sub(oa).cross(oc.sub(oa)).norm()
-      let dp = n.dot(on)
-      if dp > 0.999 {
-        return 2
-      } else if dp < -0.999 {
-        return 3
+  let rb = other_bvh.boxes[0]
+  if use_xray {
+    if cent.x > rb.max_x + 1e-5 || cent.y < rb.min_y - 1e-5 || cent.y > rb.max_y + 1e-5 ||
+      cent.z < rb.min_z - 1e-5 || cent.z > rb.max_z + 1e-5 {
+      return 0
+    }
+  } else if !rb.overlaps(qbox, 1e-5) {
+    return 0
+  }
+  // Check coplanar overlap with any triangle of `other` (only if qbox overlaps other_bvh root!)
+  if rb.overlaps(qbox, 1e-5) {
+    let near : Array[Int] = Array::with_capacity(8)
+    other_bvh.query_aabb(qbox, 1e-5, near)
+    for k in 0..<near.length() {
+      let ot = near[k]
+      let oa = other.vert(other.ti[ot])
+      let ob = other.vert(other.tj[ot])
+      let oc = other.vert(other.tk[ot])
+      let d2 = point_tri_dist_sq(cent, oa, ob, oc)
+      if d2 <= 1e-10 {
+        let on = ob.sub(oa).cross(oc.sub(oa)).norm()
+        let dp = n.dot(on)
+        if dp > 0.999 {
+          return 2
+        } else if dp < -0.999 {
+          return 3
+        }
       }
     }
   }
@@ -1360,7 +1373,7 @@ fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> (Mesh, Bool) {
       active_a.push(t)
     }
   }
-  // Intern ONLY vertices of active_a and b into local VertPool!
+  // Intern ONLY vertices of active_a and b into local VertPool (1e-7 grid snaps ~2e-8 tangent intersections while keeping 1e-6 strips distinct!)
   let vp = vp_new(1e-7)
   let va_map : Map[Int, Int] = Map::with_capacity(active_a.length() * 2 + 8)
   let vp_to_orig_a : Array[Int] = Array::with_capacity(active_a.length() * 2 + b.vert_count() + 16)
@@ -1454,7 +1467,7 @@ fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> (Mesh, Bool) {
     if y < x && y < z { let tmp = x; x = y; y = z; z = tmp }
     else if z < x && z < y { let tmp = z; z = y; y = x; x = tmp }
     let px_ = vp_get(vp, x); let py_ = vp_get(vp, y); let pz_ = vp_get(vp, z)
-    if py_.sub(px_).cross(pz_.sub(px_)).len_sq() <= 1e-24 { return }
+    if py_.sub(px_).cross(pz_.sub(px_)).len_sq() <= 1e-26 { return }
     match p_seen.get((x, z, y)) {
       Some(opp) if p_alive[opp] => {
         p_alive[opp] = false

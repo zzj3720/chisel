@@ -186,7 +186,7 @@ pub fn mesh_simplify_coplanar(mesh : Mesh) -> Mesh {
           let pc = get_v(c)
           let cr = pb.sub(pa).cross(pc.sub(pa))
           let cr_len = cr.len()
-          if cr_len <= 1e-11 { flip_ok = false; break }
+          if cr_len <= 1e-15 { flip_ok = false; break }
           let new_n = cr.scale(1.0 / cr_len)
           if new_n.dot(t_norm[t]) < 0.9999 { flip_ok = false; break }
         }
