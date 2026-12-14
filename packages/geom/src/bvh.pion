@@ -559,3 +559,86 @@ pub fn bvh_raycast(mesh : Mesh, bvh : Bvh, origin : Vec3, dir : Vec3, max_t : Do
   }
   RayHit::{ hit: best_tri >= 0, t: best_t, tri: best_tri }
 }
+
+/// Fast O(log N) BVH-accelerated point-in-closed-mesh test using ray parity with exact solid-angle fallback
+/// whenever the ray grazes a triangle edge, vertex, or tangent plane.
+pub fn bvh_point_inside(mesh : Mesh, bvh : Bvh, p : Vec3) -> Bool {
+  if bvh.is_empty() {
+    return false
+  }
+  let root_b = bvh.boxes[0]
+  if p.x < root_b.min_x - 1e-7 || p.x > root_b.max_x + 1e-7 ||
+    p.y < root_b.min_y - 1e-7 || p.y > root_b.max_y + 1e-7 ||
+    p.z < root_b.min_z - 1e-7 || p.z > root_b.max_z + 1e-7 {
+    return false
+  }
+  // Irrational unit ray direction minimizing axis-aligned edge/vertex hits
+  let dir = Vec3::{ x: 0.7313174123, y: 0.5191237841, z: 0.4437892157 }.norm()
+  let inv_d = Vec3::{ x: 1.0 / dir.x, y: 1.0 / dir.y, z: 1.0 / dir.z }
+  let stack : Array[Int] = Array::with_capacity(64)
+  stack.push(0)
+  let mut hits = 0
+  let mut uncertain = false
+  while stack.length() > 0 {
+    let n = stack.pop().unwrap_or(0)
+    if !ray_aabb_hit(p, inv_d, bvh.boxes[n], 1e20) {
+      continue
+    }
+    let l = bvh.left[n]
+    if l < 0 {
+      let start = -l - 1
+      let count = bvh.right[n]
+      for i in start..<(start + count) {
+        let ti = bvh.tri_order[i]
+        if !ray_aabb_hit(p, inv_d, bvh.tri_boxes[ti], 1e20) {
+          continue
+        }
+        let a = mesh.vert(mesh.ti[ti])
+        let b = mesh.vert(mesh.tj[ti])
+        let c = mesh.vert(mesh.tk[ti])
+        let e1 = b.sub(a)
+        let e2 = c.sub(a)
+        let h = dir.cross(e2)
+        let det = e1.dot(h)
+        if math_abs(det) < 1e-9 {
+          // Ray nearly parallel to triangle plane: check if close to triangle
+          if point_tri_dist_sq(p, a, b, c) < 1e-6 {
+            uncertain = true
+            break
+          }
+          continue
+        }
+        let f = 1.0 / det
+        let s = p.sub(a)
+        let u = f * s.dot(h)
+        if u < -1e-5 || u > 1.0 + 1e-5 {
+          continue
+        }
+        let q = s.cross(e1)
+        let v = f * dir.dot(q)
+        if v < -1e-5 || u + v > 1.0 + 1e-5 {
+          continue
+        }
+        let t = f * e2.dot(q)
+        if t < -1e-6 {
+          continue
+        }
+        // Grazing edge, vertex, or origin hit -> fall back to exact solid angle winding number
+        if t < 1e-5 || u < 1e-5 || v < 1e-5 || u + v > 1.0 - 1e-5 {
+          uncertain = true
+          break
+        }
+        hits = hits + 1
+      }
+      if uncertain { break }
+    } else {
+      stack.push(l)
+      stack.push(bvh.right[n])
+    }
+  }
+  if uncertain {
+    mesh_winding_number(mesh, p) > 0.5
+  } else {
+    (hits & 1) == 1
+  }
+}

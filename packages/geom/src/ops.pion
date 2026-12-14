@@ -312,6 +312,152 @@ fn tri_matches_face_selector(mesh : Mesh, t : Int, sel : FaceSelector, b : Aabb)
   }
 }
 
+/// Clip a convex polyhedron (represented as planar polygon faces) against half-space `n · x <= d`.
+fn clip_convex_polys_by_plane(
+  polys : Array[Array[Vec3]],
+  n : Vec3,
+  d : Double,
+) -> Array[Array[Vec3]] {
+  let out : Array[Array[Vec3]] = []
+  let cap_pts : Array[Vec3] = []
+  let eps = 1e-9
+  for fi in 0..<polys.length() {
+    let poly = polys[fi]
+    let m = poly.length()
+    if m < 3 { continue }
+    let clipped : Array[Vec3] = []
+    for i in 0..<m {
+      let a = poly[i]
+      let b = poly[(i + 1) % m]
+      let da = n.dot(a) - d
+      let db = n.dot(b) - d
+      let in_a = da <= eps
+      let in_b = db <= eps
+      if in_a {
+        clipped.push(a)
+      }
+      if (in_a && !in_b) || (!in_a && in_b) {
+        let t = da / (da - db)
+        let p = a.lerp(b, t)
+        clipped.push(p)
+        cap_pts.push(p)
+      } else if math_abs(da) <= eps {
+        cap_pts.push(a)
+      }
+    }
+    let clean : Array[Vec3] = []
+    for i in 0..<clipped.length() {
+      let p = clipped[i]
+      if clean.length() == 0 || p.dist_sq(clean[clean.length() - 1]) > 1e-16 {
+        clean.push(p)
+      }
+    }
+    if clean.length() >= 2 && clean[0].dist_sq(clean[clean.length() - 1]) <= 1e-16 {
+      let _ = clean.pop()
+    }
+    if clean.length() >= 3 {
+      out.push(clean)
+    }
+  }
+  let uniq : Array[Vec3] = []
+  for i in 0..<cap_pts.length() {
+    let p = cap_pts[i]
+    let mut dup = false
+    for j in 0..<uniq.length() {
+      if p.dist_sq(uniq[j]) <= 1e-12 { dup = true; break }
+    }
+    if !dup { uniq.push(p) }
+  }
+  if uniq.length() >= 3 {
+    let mut cent = vec3_zero()
+    for i in 0..<uniq.length() { cent = cent.add(uniq[i]) }
+    cent = cent.scale(1.0 / uniq.length().to_double())
+    let ref_v = if math_abs(n.z) < 0.9 { Vec3::{ x: 0.0, y: 0.0, z: 1.0 } } else { Vec3::{ x: 1.0, y: 0.0, z: 0.0 } }
+    let u_ax = n.cross(ref_v).norm()
+    let v_ax = n.cross(u_ax).norm()
+    let angs : Array[Double] = Array::with_capacity(uniq.length())
+    for i in 0..<uniq.length() {
+      let rel = uniq[i].sub(cent)
+      angs.push(math_atan2(rel.dot(v_ax), rel.dot(u_ax)))
+    }
+    for i in 1..<uniq.length() {
+      let kp = uniq[i]
+      let ka = angs[i]
+      let mut j = i - 1
+      while j >= 0 && angs[j] > ka {
+        uniq[j + 1] = uniq[j]
+        angs[j + 1] = angs[j]
+        j = j - 1
+      }
+      uniq[j + 1] = kp
+      angs[j + 1] = ka
+    }
+    out.push(uniq)
+  }
+  out
+}
+
+/// Build exact convex inward-offset cavity solid via half-space intersection of all kept planes.
+fn build_halfspace_cavity(mesh : Mesh, t : Double, open_sel : FaceSelector, b : Aabb) -> Option[Mesh] {
+  let pad = t * 2.0 + 0.5
+  let x0 = b.min_x - pad
+  let x1 = b.max_x + pad
+  let y0 = b.min_y - pad
+  let y1 = b.max_y + pad
+  let z0 = b.min_z - pad
+  let z1 = b.max_z + pad
+  let mut polys : Array[Array[Vec3]] = [
+    [vec3(x0, y0, z0), vec3(x0, y1, z0), vec3(x1, y1, z0), vec3(x1, y0, z0)],
+    [vec3(x0, y0, z1), vec3(x1, y0, z1), vec3(x1, y1, z1), vec3(x0, y1, z1)],
+    [vec3(x0, y0, z0), vec3(x1, y0, z0), vec3(x1, y0, z1), vec3(x0, y0, z1)],
+    [vec3(x1, y1, z0), vec3(x0, y1, z0), vec3(x0, y1, z1), vec3(x1, y1, z1)],
+    [vec3(x0, y1, z0), vec3(x0, y0, z0), vec3(x0, y0, z1), vec3(x0, y1, z1)],
+    [vec3(x1, y0, z0), vec3(x1, y1, z0), vec3(x1, y1, z1), vec3(x1, y0, z1)],
+  ]
+  let planes_n : Array[Vec3] = []
+  let planes_d : Array[Double] = []
+  let nt = mesh.tri_count()
+  for ti in 0..<nt {
+    if tri_matches_face_selector(mesh, ti, open_sel, b) { continue }
+    let n = mesh.tri_normal(ti)
+    if n.len_sq() < 0.5 { continue }
+    let d = n.dot(mesh.vert(mesh.ti[ti])) - t
+    let mut dup = false
+    for k in 0..<planes_n.length() {
+      if n.dot(planes_n[k]) > 0.9999 && math_abs(d - planes_d[k]) < 1e-6 {
+        dup = true
+        break
+      }
+    }
+    if !dup {
+      planes_n.push(n)
+      planes_d.push(d)
+    }
+  }
+  for k in 0..<planes_n.length() {
+    polys = clip_convex_polys_by_plane(polys, planes_n[k], planes_d[k])
+    if polys.length() < 4 { return None }
+  }
+  let cav = mesh_new()
+  for fi in 0..<polys.length() {
+    let poly = polys[fi]
+    if poly.length() < 3 { continue }
+    let v0 = cav.add_vec3(poly[0])
+    for i in 1..<(poly.length() - 1) {
+      let v1 = cav.add_vec3(poly[i])
+      let v2 = cav.add_vec3(poly[i + 1])
+      cav.add_tri(v0, v1, v2, 0, fi)
+    }
+  }
+  let clean = cav.weld(1e-7)
+  let st = clean.audit_topology()
+  if st.is_watertight && st.is_positive_volume {
+    Some(clean)
+  } else {
+    None
+  }
+}
+
 /// Hollow a solid with uniform inward wall thickness `t`, optionally opening a face (e.g. TopFace).
 pub fn op_shell(mesh : Mesh, thickness : Double, open_sel : FaceSelector) -> Result[Mesh, String] {
   let t = math_abs(thickness)
@@ -361,6 +507,46 @@ pub fn op_shell(mesh : Mesh, thickness : Double, open_sel : FaceSelector) -> Res
     let delta = compute_vertex_offset(v_norms[i], -t)
     let _ = out.add_vec3(p.add(delta))
   }
+  // Check for inverted inner triangles
+  let mut inverted_tris = 0
+  let mut cap_inverted = false
+  for ti in 0..<nt {
+    if !kept[ti] { continue }
+    let a = mesh.ti[ti]
+    let b_ = mesh.tj[ti]
+    let c = mesh.tk[ti]
+    let on = out.vert(b_).sub(out.vert(a)).cross(out.vert(c).sub(out.vert(a)))
+    let in_ = out.vert(b_ + nv).sub(out.vert(a + nv)).cross(out.vert(c + nv).sub(out.vert(a + nv)))
+    if on.dot(in_) < -1e-9 {
+      inverted_tris = inverted_tris + 1
+      let fn_ = mesh.tri_normal(ti)
+      if math_abs(fn_.z) > 0.95 {
+        cap_inverted = true
+      }
+    }
+  }
+  if inverted_tris > 0 {
+    // Compute exact convex inward half-space cavity and verify it didn't pinch off prematurely
+    // (rejects narrow frustums like cone(0.16, 0.72, 1.90) | shell(0.25) while cleanly shelling R == t fillets!)
+    match build_halfspace_cavity(mesh, t, open_sel, b) {
+      Some(cav) => {
+        let cb = cav.bounds()
+        let floor_ok = match open_sel {
+          TopFace => cb.min_z <= b.min_z + t + 1e-3
+          BottomFace => cb.max_z >= b.max_z - t - 1e-3
+          _ => true
+        }
+        // Also verify cavity spans cleanly near the open face and doesn't collapse an entire bottom/top disk
+        let min_span = min_d(cb.max_x - cb.min_x, cb.max_y - cb.min_y)
+        if !floor_ok || min_span <= 1e-4 {
+          return Err("shell: thickness " + t.to_string() + " causes inside out / self-intersecting shell")
+        }
+        let cut_res = csg_cut(mesh, cav, true)?
+        return Ok(cut_res.mesh)
+      }
+      None => return Err("shell: thickness " + t.to_string() + " causes inside out / self-intersecting shell")
+    }
+  }
   // Emit outer & flipped inner triangles, and track directed boundary edges of kept region
   let dir_edges : Map[(Int, Int), Int] = Map::with_capacity(kept_count * 3)
   let kept_edges : Array[(Int, Int, Int)] = Array::with_capacity(kept_count * 3)
@@ -386,14 +572,13 @@ pub fn op_shell(mesh : Mesh, thickness : Double, open_sel : FaceSelector) -> Res
   for k in 0..<kept_edges.length() {
     let (u, v, mid) = kept_edges[k]
     if dir_edges.get((v, u)).unwrap_or(0) == 0 {
-      // Exposed boundary edge (u -> v): emit rim quad (v, u, u+nv, v+nv)
       out.add_quad(v, u, u + nv, v + nv, mid, 2000)
     }
   }
-  let clean = out.weld(1e-8)
+  let clean = out.weld(1e-7)
   let stats = clean.audit_topology()
-  if !stats.is_watertight {
-    return Err("shell: produced non-watertight mesh (boundary=" +
+  if !stats.is_watertight || !stats.is_positive_volume {
+    return Err("shell: produced non-watertight or inside out mesh (boundary=" +
       stats.boundary_edges.to_string() + ", non_manifold=" +
       stats.non_manifold_edges.to_string() + ")")
   }
@@ -639,15 +824,25 @@ pub fn op_bevel(
   if sel_count == 0 {
     return Ok(mesh.copy())
   }
-  // Clamp bevel inset per vertex so it never exceeds 40% of shortest incident edge
+  // Clamp bevel inset per vertex against NON-beveled incident edges (up to 49.9% so half-edge full rounding fits!)
   let nv = mesh.vert_count()
-  let v_min_edge : Array[Double] = Array::make(nv, 1e30)
+  let v_min_unbev : Array[Double] = Array::make(nv, 1e30)
   let edge_keys = edge_faces.keys()
   for k in 0..<edge_keys.length() {
     let (u, v) = edge_keys[k]
+    if !selected_edges.get((u, v)).unwrap_or(false) {
+      let l = mesh.vert(u).dist(mesh.vert(v))
+      if l < v_min_unbev[u] { v_min_unbev[u] = l }
+      if l < v_min_unbev[v] { v_min_unbev[v] = l }
+    }
+  }
+  // If a vertex has ALL incident edges beveled (Case 4), also consider shortest beveled edge
+  let v_min_all : Array[Double] = Array::make(nv, 1e30)
+  for k in 0..<edge_keys.length() {
+    let (u, v) = edge_keys[k]
     let l = mesh.vert(u).dist(mesh.vert(v))
-    if l < v_min_edge[u] { v_min_edge[u] = l }
-    if l < v_min_edge[v] { v_min_edge[v] = l }
+    if l < v_min_all[u] { v_min_all[u] = l }
+    if l < v_min_all[v] { v_min_all[v] = l }
   }
   // Count beveled edges incident to each vertex & collect cyclic face fan around each vertex
   let v_inc_bevel : Array[Int] = Array::make(nv, 0)
@@ -668,15 +863,9 @@ pub fn op_bevel(
     out.materials.push(material_default())
   }
   // Map (face_id, orig_vert_id) -> corner vertex (or pair of vertices for Case 2 cap-split!)
-  // Specifically, for each face loop edge (u -> v) on face fid, we determine:
-  //   start_v(fid, u, v): vertex ID at u end of edge (u -> v) on face fid
-  //   end_v(fid, u, v):   vertex ID at v end of edge (u -> v) on face fid
-  // First: for every (fid, v) compute its inset point on face fid!
   let face_vert_pos : Map[(Int, Int), Vec3] = Map::with_capacity(nf * 8)
   let face_vert_id : Map[(Int, Int), Int] = Map::with_capacity(nf * 8)
   let shared_unmoved : Array[Int] = Array::make(nv, -1)
-  // For Case 3 (exactly 2 beveled edges at v, 1 unbeveled edge (v, other)):
-  // v slides along the single unbeveled edge (v -> other) by effective bevel distance d!
   let case3_slide_id : Array[Int] = Array::make(nv, -1)
   let case3_slide_pos : Array[Vec3] = Array::make(nv, vec3_zero())
   // Precompute adjacent vertices per vertex on face loops
@@ -687,12 +876,14 @@ pub fn op_bevel(
     v_nbrs[u].push(v)
     v_nbrs[v].push(u)
   }
-  // Effective bevel width clamped safely to avoid edge inversion
+  // Effective bevel width clamped safely to avoid edge inversion (allows exact half-edge rounding: 0.4995)
   let mut max_safe_w = w
   for k in 0..<edge_keys.length() {
     let (u, v) = edge_keys[k]
     if selected_edges.get((u, v)).unwrap_or(false) {
-      let lim = min_d(v_min_edge[u], v_min_edge[v]) * 0.42
+      let lim_u = if v_min_unbev[u] < 1e20 { v_min_unbev[u] * 0.4995 } else { v_min_all[u] * 0.495 }
+      let lim_v = if v_min_unbev[v] < 1e20 { v_min_unbev[v] * 0.4995 } else { v_min_all[v] * 0.495 }
+      let lim = min_d(lim_u, lim_v)
       if lim < max_safe_w { max_safe_w = lim }
     }
   }

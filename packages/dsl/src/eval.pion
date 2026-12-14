@@ -351,18 +351,17 @@ fn apply_pipe_op(
     } else {
       geom::BoolOp::Intersect
     }
-    // Support batch `at=[(x,y,z), ...]`!
+    // Support batch `at=[(x,y,z), ...]` with pairwise-disjoint single-pass batching!
     match find_named(args, "at") {
       Some(VList(pts)) => {
-        let mut cur = target
+        let tools : Array[geom::Mesh] = Array::with_capacity(pts.length())
         for i in 0..<pts.length() {
           let p = as_vec3(pts[i], op + ".at")?
-          let moved = geom::op_move(tool, p.x, p.y, p.z)
-          let r = geom::csg_bool(cur, moved, bool_op, strict)?
-          if r.approximate { sess.approximate = true }
-          cur = r.mesh
+          tools.push(geom::op_move(tool, p.x, p.y, p.z))
         }
-        return Ok(cur)
+        let r = geom::csg_bool_batch(target, tools, bool_op, strict)?
+        if r.approximate { sess.approximate = true }
+        return Ok(r.mesh)
       }
       Some(VTuple(ts)) if ts.length() == 3 => {
         let p = as_vec3(Value::VTuple(ts), op + ".at")?
@@ -401,6 +400,20 @@ fn apply_pipe_op(
         }
         _ => return Err("bevel expects (width) or (selector, width, segs=1)")
       }
+    }
+    match find_named(args, "width") {
+      Some(v) => width = as_num(v, "bevel.width")?
+      None => ()
+    }
+    match find_named(args, "edges") {
+      Some(v) => {
+        let s = as_str(v, "bevel.edges")?
+        sel = match geom::parse_edge_selector(s) {
+          Some(es) => es
+          None => return Err("unknown edge selector `" + s + "`")
+        }
+      }
+      None => ()
     }
     match find_named(args, "segs") {
       Some(v) => segs = as_num(v, "bevel.segs")?.to_int()
@@ -502,6 +515,33 @@ fn apply_pipe_op(
   Err("unknown pipe operation `" + op + "`")
 }
 
+fn apply_prim_placement(mesh : geom::Mesh, args : Array[EvalArg]) -> Result[geom::Mesh, String] {
+  let mut m = mesh
+  match find_named(args, "axis") {
+    Some(v) => {
+      let ax = as_str(v, "axis")?
+      if ax == "x" || ax == "X" { m = geom::op_rot(m, 0.0, 90.0, 0.0) }
+      else if ax == "y" || ax == "Y" { m = geom::op_rot(m, -90.0, 0.0, 0.0) }
+    }
+    None => ()
+  }
+  match find_named(args, "z0") {
+    Some(v) => {
+      let z0 = as_num(v, "z0")?
+      m = geom::op_align(m, 2, geom::AlignMode::AlignMin, z0)
+    }
+    None => ()
+  }
+  match find_named(args, "at") {
+    Some(v) => {
+      let p = as_vec3(v, "at")?
+      m = geom::op_move(m, p.x, p.y, p.z)
+    }
+    None => ()
+  }
+  Ok(m)
+}
+
 fn eval_builtin_call(
   sess : Session,
   name : String,
@@ -510,45 +550,71 @@ fn eval_builtin_call(
 ) -> Result[Value, String] {
   let pos = pos_args(args)
   if name == "box" {
-    if pos.length() == 1 {
+    let raw = if pos.length() == 1 {
       let s = as_num(pos[0], "box")?
-      return Ok(Value::VMesh(geom::prim_box(s, s, s)))
+      if s <= 0.0 { return Err("box: dimensions must be non-zero positive") }
+      geom::prim_box(s, s, s)
+    } else if pos.length() == 3 {
+      let w = as_num(pos[0], "box.w")?
+      let d = as_num(pos[1], "box.d")?
+      let h = as_num(pos[2], "box.h")?
+      if w <= 0.0 || d <= 0.0 || h <= 0.0 { return Err("box: dimensions must be non-zero positive") }
+      geom::prim_box(w, d, h)
+    } else {
+      return Err("box expects (s) or (w, d, h)")
     }
-    if pos.length() == 3 {
-      return Ok(Value::VMesh(geom::prim_box(
-        as_num(pos[0], "box.w")?,
-        as_num(pos[1], "box.d")?,
-        as_num(pos[2], "box.h")?,
-      )))
-    }
-    return Err("box expects (s) or (w, d, h)")
+    return Ok(Value::VMesh(apply_prim_placement(raw, args)?))
   }
   if name == "cyl" || name == "cylinder" {
     let segs = match find_named(args, "segs") {
       Some(v) => as_num(v, "cyl.segs")?.to_int()
       None => 32
     }
-    if pos.length() == 2 {
-      return Ok(Value::VMesh(geom::prim_cyl(as_num(pos[0], "cyl.r")?, as_num(pos[1], "cyl.h")?, segs)))
-    }
-    if pos.length() == 3 {
+    let raw = if pos.length() == 2 {
+      let r = as_num(pos[0], "cyl.r")?
+      let h = as_num(pos[1], "cyl.h")?
+      if r <= 0.0 || h <= 0.0 { return Err("cyl: radius and height must be non-zero positive") }
+      geom::prim_cyl(r, h, segs)
+    } else if pos.length() == 3 {
       let r1 = as_num(pos[0], "cyl.r1")?
       let r2 = as_num(pos[1], "cyl.r2")?
       let h = as_num(pos[2], "cyl.h")?
-      return Ok(Value::VMesh(geom::prim_cyl_r(r1, r2, h, segs)))
+      if (r1 <= 0.0 && r2 <= 0.0) || r1 < 0.0 || r2 < 0.0 || h <= 0.0 {
+        return Err("cyl: invalid frustum dimensions")
+      }
+      geom::prim_cyl_r(r1, r2, h, segs)
+    } else {
+      return Err("cyl expects (r, h, segs=32) or (r_bot, r_top, h, segs=32)")
     }
-    return Err("cyl expects (r, h, segs=32) or (r_bot, r_top, h, segs=32)")
+    return Ok(Value::VMesh(apply_prim_placement(raw, args)?))
   }
   if name == "cone" {
-    if pos.length() < 2 { return Err("cone expects (r, h, segs=32)") }
     let segs = match find_named(args, "segs") {
       Some(v) => as_num(v, "cone.segs")?.to_int()
-      None => if pos.length() >= 3 { as_num(pos[2], "cone.segs")?.to_int() } else { 32 }
+      None => 32
     }
-    return Ok(Value::VMesh(geom::prim_cone(as_num(pos[0], "cone.r")?, as_num(pos[1], "cone.h")?, segs)))
+    let raw = if pos.length() == 2 {
+      let r = as_num(pos[0], "cone.r")?
+      let h = as_num(pos[1], "cone.h")?
+      if r <= 0.0 || h <= 0.0 { return Err("cone: radius and height must be positive") }
+      geom::prim_cone(r, h, segs)
+    } else if pos.length() == 3 {
+      let r1 = as_num(pos[0], "cone.r1")?
+      let r2 = as_num(pos[1], "cone.r2")?
+      let h = as_num(pos[2], "cone.h")?
+      if (r1 <= 0.0 && r2 <= 0.0) || r1 < 0.0 || r2 < 0.0 || h <= 0.0 {
+        return Err("cone: invalid frustum dimensions")
+      }
+      geom::prim_cyl_r(r1, r2, h, segs)
+    } else {
+      return Err("cone expects (r, h, segs=32) or (r_bot, r_top, h, segs=32)")
+    }
+    return Ok(Value::VMesh(apply_prim_placement(raw, args)?))
   }
   if name == "sphere" {
     if pos.length() < 1 { return Err("sphere expects (r, segs=32, rings=20)") }
+    let r = as_num(pos[0], "sphere.r")?
+    if r <= 0.0 { return Err("sphere: radius must be positive") }
     let segs = match find_named(args, "segs") {
       Some(v) => as_num(v, "sphere.segs")?.to_int()
       None => if pos.length() >= 2 { as_num(pos[1], "sphere.segs")?.to_int() } else { 32 }
@@ -557,10 +623,15 @@ fn eval_builtin_call(
       Some(v) => as_num(v, "sphere.rings")?.to_int()
       None => if pos.length() >= 3 { as_num(pos[2], "sphere.rings")?.to_int() } else { 20 }
     }
-    return Ok(Value::VMesh(geom::prim_sphere(as_num(pos[0], "sphere.r")?, segs, rings)))
+    return Ok(Value::VMesh(apply_prim_placement(geom::prim_sphere(r, segs, rings), args)?))
   }
   if name == "torus" {
     if pos.length() < 2 { return Err("torus expects (major_r, minor_r, segs=32, tube_segs=16)") }
+    let maj_r = as_num(pos[0], "torus.major_r")?
+    let min_r = as_num(pos[1], "torus.minor_r")?
+    if maj_r <= 0.0 || min_r <= 0.0 || min_r >= maj_r {
+      return Err("torus: minor radius must be positive and strictly smaller than major radius")
+    }
     let maj_s = match find_named(args, "segs") {
       Some(v) => as_num(v, "torus.segs")?.to_int()
       None => 32
@@ -569,20 +640,15 @@ fn eval_builtin_call(
       Some(v) => as_num(v, "torus.tube_segs")?.to_int()
       None => 16
     }
-    return Ok(Value::VMesh(geom::prim_torus(
-      as_num(pos[0], "torus.major_r")?,
-      as_num(pos[1], "torus.minor_r")?,
-      maj_s,
-      min_s,
-    )))
+    return Ok(Value::VMesh(apply_prim_placement(geom::prim_torus(maj_r, min_r, maj_s, min_s), args)?))
   }
   if name == "prism" {
     if pos.length() < 3 { return Err("prism expects (sides, r, h)") }
-    return Ok(Value::VMesh(geom::prim_prism(
-      as_num(pos[0], "prism.sides")?.to_int(),
-      as_num(pos[1], "prism.r")?,
-      as_num(pos[2], "prism.h")?,
-    )))
+    let sides = as_num(pos[0], "prism.sides")?.to_int()
+    let r = as_num(pos[1], "prism.r")?
+    let h = as_num(pos[2], "prism.h")?
+    if sides < 3 || r <= 0.0 || h <= 0.0 { return Err("prism: invalid parameters") }
+    return Ok(Value::VMesh(apply_prim_placement(geom::prim_prism(sides, r, h), args)?))
   }
   if name == "extrude" {
     if pos.length() < 2 { return Err("extrude expects ([(x,y), ...], h)") }
@@ -595,7 +661,8 @@ fn eval_builtin_call(
       _ => return Err("extrude first argument must be a list of (x, y) points")
     }
     let h = as_num(pos[1], "extrude.h")?
-    return Ok(Value::VMesh(geom::prim_extrude(pts, h)))
+    if h <= 0.0 { return Err("extrude: height must be non-zero positive") }
+    return Ok(Value::VMesh(apply_prim_placement(geom::prim_extrude(pts, h), args)?))
   }
   if name == "revolve" {
     if pos.length() < 1 { return Err("revolve expects ([(r,z), ...], segs=32)") }
@@ -611,7 +678,36 @@ fn eval_builtin_call(
       Some(v) => as_num(v, "revolve.segs")?.to_int()
       None => if pos.length() >= 2 { as_num(pos[1], "revolve.segs")?.to_int() } else { 32 }
     }
-    return Ok(Value::VMesh(geom::prim_revolve(pts, segs)))
+    return Ok(Value::VMesh(apply_prim_placement(geom::prim_revolve(pts, segs), args)?))
+  }
+  if name == "units" {
+    return Ok(Value::VUnit)
+  }
+  if name == "checkpoint" {
+    let tag = if pos.length() >= 1 { as_str(pos[0], "checkpoint")? } else { "default" }
+    sess.checkpoint(tag)
+    return Ok(Value::VUnit)
+  }
+  if name == "rollback" || name == "restore" {
+    let tag = if pos.length() >= 1 { as_str(pos[0], "rollback")? } else { "default" }
+    sess.restore(tag)?
+    return Ok(Value::VUnit)
+  }
+  if name == "range" {
+    let (start, stop) = if pos.length() == 1 {
+      (0, as_num(pos[0], "range")?.to_int())
+    } else if pos.length() >= 2 {
+      (as_num(pos[0], "range.start")?.to_int(), as_num(pos[1], "range.stop")?.to_int())
+    } else {
+      return Err("range expects (n) or (start, stop)")
+    }
+    let out : Array[Value] = []
+    let mut k = start
+    while k < stop {
+      out.push(Value::VNum(k.to_double()))
+      k = k + 1
+    }
+    return Ok(Value::VList(out))
   }
   // Scene visibility / pivot management
   if name == "hide" {
@@ -628,7 +724,7 @@ fn eval_builtin_call(
     }
     return Ok(Value::VUnit)
   }
-  if name == "delete" {
+  if name == "delete" || name == "del" {
     if pos.length() >= 1 {
       let pname = as_str(pos[0], "delete")?
       sess.vars.remove(pname)
@@ -680,11 +776,20 @@ fn eval_builtin_call(
     queries.push(inspect::scene_audit_to_json(audit))
     return Ok(Value::VUnit)
   }
-  // Math helpers
-  if name == "sin" && pos.length() == 1 { return Ok(Value::VNum(math_sin(as_num(pos[0], "sin")? * geom::DEG2RAD))) }
-  if name == "cos" && pos.length() == 1 { return Ok(Value::VNum(math_cos(as_num(pos[0], "cos")? * geom::DEG2RAD))) }
+  // Math helpers (radians, matching standard Python/Sculta math)
+  if name == "sin" && pos.length() == 1 { return Ok(Value::VNum(math_sin(as_num(pos[0], "sin")?))) }
+  if name == "cos" && pos.length() == 1 { return Ok(Value::VNum(math_cos(as_num(pos[0], "cos")?))) }
+  if name == "tan" && pos.length() == 1 { return Ok(Value::VNum(math_tan(as_num(pos[0], "tan")?))) }
   if name == "sqrt" && pos.length() == 1 { return Ok(Value::VNum(math_sqrt(as_num(pos[0], "sqrt")?))) }
   if name == "abs" && pos.length() == 1 { return Ok(Value::VNum(math_abs(as_num(pos[0], "abs")?))) }
+  if name == "floor" && pos.length() == 1 { return Ok(Value::VNum(math_floor(as_num(pos[0], "floor")?))) }
+  if name == "ceil" && pos.length() == 1 { return Ok(Value::VNum(math_ceil(as_num(pos[0], "ceil")?))) }
+  if name == "min" && pos.length() == 2 { return Ok(Value::VNum(geom::min_d(as_num(pos[0], "min")?, as_num(pos[1], "min")?))) }
+  if name == "max" && pos.length() == 2 { return Ok(Value::VNum(geom::max_d(as_num(pos[0], "max")?, as_num(pos[1], "max")?))) }
+  if name == "clamp" && pos.length() == 3 {
+    return Ok(Value::VNum(geom::clamp_d(as_num(pos[0], "clamp")?, as_num(pos[1], "clamp")?, as_num(pos[2], "clamp")?)))
+  }
+  if name == "pow" && pos.length() == 2 { return Ok(Value::VNum(math_pow(as_num(pos[0], "pow")?, as_num(pos[1], "pow")?))) }
   Err("unknown function `" + name + "`")
 }
 
@@ -722,6 +827,33 @@ fn eval_expr(
       }
       Ok(Value::VList(out))
     }
+    EListComp(body, var_name, iter_e) => {
+      let iter_v = eval_expr(sess, iter_e, strict, queries, pending_pivot)?
+      let items = match iter_v {
+        VList(xs) => xs
+        _ => return Err("list comprehension iterable must be a list")
+      }
+      let prev_binding = sess.vars.get(var_name)
+      let out : Array[Value] = Array::with_capacity(items.length())
+      for i in 0..<items.length() {
+        sess.vars.set(var_name, items[i])
+        match eval_expr(sess, body, strict, queries, pending_pivot) {
+          Ok(v) => out.push(v)
+          Err(e) => {
+            match prev_binding {
+              Some(pb) => sess.vars.set(var_name, pb)
+              None => sess.vars.remove(var_name)
+            }
+            return Err(e)
+          }
+        }
+      }
+      match prev_binding {
+        Some(pb) => sess.vars.set(var_name, pb)
+        None => sess.vars.remove(var_name)
+      }
+      Ok(Value::VList(out))
+    }
     ENeg(inner) => {
       let v = as_num(eval_expr(sess, inner, strict, queries, pending_pivot)?, "unary -")?
       Ok(Value::VNum(-v))
@@ -734,6 +866,8 @@ fn eval_expr(
       else if op == "*" { Ok(Value::VNum(lv * rv)) }
       else if op == "/" {
         if math_abs(rv) < 1e-15 { Err("division by zero") } else { Ok(Value::VNum(lv / rv)) }
+      } else if op == "%" {
+        if math_abs(rv) < 1e-15 { Err("modulo by zero") } else { Ok(Value::VNum(lv - math_floor(lv / rv) * rv)) }
       } else {
         Err("unknown binary operator `" + op + "`")
       }

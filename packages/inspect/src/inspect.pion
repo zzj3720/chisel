@@ -151,7 +151,7 @@ pub fn analyze_pair_contact(
   b : geom::Mesh,
   near_gap_thresh : Double,
 ) -> PairContact {
-  let contact_tol = 1e-3
+  let contact_tol = 3e-4
   let box_a = a.bounds()
   let box_b = b.bounds()
   if box_a.is_empty() || box_b.is_empty() {

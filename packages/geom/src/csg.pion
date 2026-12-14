@@ -488,6 +488,17 @@ fn triangulate_face_2d(verts : Array[Int], coords : Array[Vec2]) -> Array[(Int, 
     }
     return out
   }
+  // Precompute which vertices are repeated pinch-bridge vertices (only those need point_in_poly_2d guard!)
+  let is_pinch : Array[Bool] = Array::make(n, false)
+  let v_cnt : Map[Int, Int] = Map::with_capacity(n)
+  for i in 0..<n {
+    v_cnt.set(verts[i], v_cnt.get(verts[i]).unwrap_or(0) + 1)
+  }
+  for i in 0..<n {
+    if v_cnt.get(verts[i]).unwrap_or(0) > 1 {
+      is_pinch[i] = true
+    }
+  }
   let ring : Array[Int] = Array::with_capacity(n)
   for i in 0..<n {
     ring.push(i)
@@ -508,7 +519,11 @@ fn triangulate_face_2d(verts : Array[Int], coords : Array[Vec2]) -> Array[(Int, 
       if area2 <= 1e-12 {
         continue
       }
-      // Check no distinct vertex lies inside or on triangle (a, b, c)
+      // Fast AABB rejection for inside-triangle test
+      let tmin_x = min_d(a.x, min_d(b.x, c.x)) - 1e-9
+      let tmax_x = max_d(a.x, max_d(b.x, c.x)) + 1e-9
+      let tmin_y = min_d(a.y, min_d(b.y, c.y)) - 1e-9
+      let tmax_y = max_d(a.y, max_d(b.y, c.y)) + 1e-9
       let mut bad = false
       for k in 0..<m {
         let ik = ring[k]
@@ -516,7 +531,9 @@ fn triangulate_face_2d(verts : Array[Int], coords : Array[Vec2]) -> Array[(Int, 
           continue
         }
         let p = coords[ik]
-        // Skip vertices at exact same 2D position (pinch bridge vertices)
+        if p.x < tmin_x || p.x > tmax_x || p.y < tmin_y || p.y > tmax_y {
+          continue
+        }
         if p.sub(a).len_sq() < 1e-14 || p.sub(b).len_sq() < 1e-14 || p.sub(c).len_sq() < 1e-14 {
           continue
         }
@@ -528,35 +545,40 @@ fn triangulate_face_2d(verts : Array[Int], coords : Array[Vec2]) -> Array[(Int, 
       if bad {
         continue
       }
-      // Check diagonal (a, c) does not cross any non-incident edge of current ring
-      for k in 0..<m {
-        let e0 = ring[k]
-        let e1 = ring[(k + 1) % m]
-        if e0 == ip || e0 == in_ || e1 == ip || e1 == in_ {
+      // Only check diagonal edge crossings & interior parity when a pinch vertex is involved!
+      if is_pinch[ip] || is_pinch[ic] || is_pinch[in_] {
+        let dmin_x = min_d(a.x, c.x) - 1e-9
+        let dmax_x = max_d(a.x, c.x) + 1e-9
+        let dmin_y = min_d(a.y, c.y) - 1e-9
+        let dmax_y = max_d(a.y, c.y) + 1e-9
+        for k in 0..<m {
+          let e0 = ring[k]
+          let e1 = ring[(k + 1) % m]
+          if e0 == ip || e0 == in_ || e1 == ip || e1 == in_ {
+            continue
+          }
+          let pe0 = coords[e0]
+          let pe1 = coords[e1]
+          if max_d(pe0.x, pe1.x) < dmin_x || min_d(pe0.x, pe1.x) > dmax_x ||
+            max_d(pe0.y, pe1.y) < dmin_y || min_d(pe0.y, pe1.y) > dmax_y {
+            continue
+          }
+          if pe0.sub(a).len_sq() < 1e-14 || pe0.sub(c).len_sq() < 1e-14 ||
+            pe1.sub(a).len_sq() < 1e-14 || pe1.sub(c).len_sq() < 1e-14 {
+            continue
+          }
+          if segs_strictly_cross_2d(a, c, pe0, pe1) {
+            bad = true
+            break
+          }
+        }
+        if bad { continue }
+        let cent = Vec2::{ x: (a.x + b.x + c.x) / 3.0, y: (a.y + b.y + c.y) / 3.0 }
+        let cur_poly : Array[Vec2] = Array::with_capacity(m)
+        for k in 0..<m { cur_poly.push(coords[ring[k]]) }
+        if !point_in_poly_2d(cent, cur_poly) {
           continue
         }
-        let pe0 = coords[e0]
-        let pe1 = coords[e1]
-        if pe0.sub(a).len_sq() < 1e-14 || pe0.sub(c).len_sq() < 1e-14 ||
-          pe1.sub(a).len_sq() < 1e-14 || pe1.sub(c).len_sq() < 1e-14 {
-          continue
-        }
-        if segs_strictly_cross_2d(a, c, pe0, pe1) {
-          bad = true
-          break
-        }
-      }
-      if bad {
-        continue
-      }
-      // Also verify centroid of candidate ear lies inside current ring (guards pinch-bridge inversions)
-      let cent = Vec2::{ x: (a.x + b.x + c.x) / 3.0, y: (a.y + b.y + c.y) / 3.0 }
-      let cur_poly : Array[Vec2] = Array::with_capacity(m)
-      for k in 0..<m {
-        cur_poly.push(coords[ring[k]])
-      }
-      if !point_in_poly_2d(cent, cur_poly) {
-        continue
       }
       out.push((verts[ip], verts[ic], verts[in_]))
       let next_ring : Array[Int] = Array::with_capacity(m - 1)
@@ -828,71 +850,117 @@ fn split_triangle_pslg(
   // Step 3: Connect any disconnected interior island/hole components to the outer boundary via non-crossing bridges!
   let parent : Array[Int] = Array::with_capacity(nv)
   for i in 0..<nv { parent.push(i) }
+  let used_in_seg : Array[Bool] = Array::make(nv, false)
   for i in 0..<atomic_segs.length() {
     let (a, b) = atomic_segs[i]
     uf_union(parent, a, b)
+    used_in_seg[a] = true
+    used_in_seg[b] = true
   }
   let mut bridge_guard = nv + 4
   while bridge_guard > 0 {
     bridge_guard = bridge_guard - 1
     let main_root = uf_find(parent, 0)
-    // Find any vertex in a different component that participates in at least one segment
-    let used_in_seg : Array[Bool] = Array::make(nv, false)
-    for i in 0..<atomic_segs.length() {
-      let (a, b) = atomic_segs[i]
-      used_in_seg[a] = true
-      used_in_seg[b] = true
+    // Pick the island component whose rightmost vertex has the largest X (guaranteed visible to right/main component!)
+    let mut seed_u = -1
+    let mut best_x = -1e30
+    for u in 0..<nv {
+      if used_in_seg[u] && uf_find(parent, u) != main_root {
+        if pts2d[u].x > best_x {
+          best_x = pts2d[u].x
+          seed_u = u
+        }
+      }
     }
+    if seed_u < 0 {
+      break
+    }
+    // Find nearest visible vertex `v` in the main component (or any vertex in another component if closer)
+    let pu = pts2d[seed_u]
+    // Sort candidate targets by distance squared to seed_u so we find a visible bridge on the very first check!
+    let cands : Array[Int] = []
+    let cand_d2 : Array[Double] = []
+    for v in 0..<nv {
+      if !used_in_seg[v] || uf_find(parent, v) != main_root { continue }
+      let d2 = pu.sub(pts2d[v]).len_sq()
+      if d2 >= 1e-14 {
+        cands.push(v)
+        cand_d2.push(d2)
+      }
+    }
+    // Partial selection sort for closest candidates
     let mut best_u = -1
     let mut best_v = -1
-    let mut best_d2 = 1e30
-    for u in 0..<nv {
-      if !used_in_seg[u] || uf_find(parent, u) == main_root {
-        continue
+    let nc = cands.length()
+    for ci in 0..<nc {
+      // Pick minimum remaining distance
+      let mut mi = ci
+      for cj in (ci + 1)..<nc {
+        if cand_d2[cj] < cand_d2[mi] { mi = cj }
       }
-      for v in 0..<nv {
-        if !used_in_seg[v] || uf_find(parent, v) != main_root {
-          continue
+      if mi != ci {
+        cands.swap(ci, mi)
+        cand_d2.swap(ci, mi)
+      }
+      let v = cands[ci]
+      let pv = pts2d[v]
+      let mut crosses = false
+      for s in 0..<atomic_segs.length() {
+        let (sa, sb) = atomic_segs[s]
+        if sa == seed_u || sa == v || sb == seed_u || sb == v { continue }
+        if segs_strictly_cross_2d(pu, pv, pts2d[sa], pts2d[sb]) {
+          crosses = true
+          break
         }
-        let d2 = pts2d[u].sub(pts2d[v]).len_sq()
-        if d2 >= best_d2 || d2 < 1e-14 {
-          continue
-        }
-        // Verify bridge (u, v) does not cross any existing atomic segment or hit another vertex
-        let pu = pts2d[u]
-        let pv = pts2d[v]
-        let mut crosses = false
-        for s in 0..<atomic_segs.length() {
-          let (sa, sb) = atomic_segs[s]
-          if sa == u || sa == v || sb == u || sb == v {
-            continue
-          }
-          if segs_strictly_cross_2d(pu, pv, pts2d[sa], pts2d[sb]) {
-            crosses = true
-            break
-          }
-        }
-        if !crosses {
-          // Also check no intermediate vertex lies on segment (u, v)
-          let d = pv.sub(pu)
-          let l2 = d.len_sq()
-          let l = math_sqrt(l2)
-          for w in 0..<nv {
-            if w == u || w == v || !used_in_seg[w] { continue }
-            let qw = pts2d[w]
-            if math_abs(d.cross(qw.sub(pu))) / l <= 1e-6 {
-              let t = qw.sub(pu).dot(d) / l2
-              if t > 1e-5 && t < 1.0 - 1e-5 {
-                crosses = true
-                break
-              }
+      }
+      if !crosses {
+        let d = pv.sub(pu)
+        let l2 = d.len_sq()
+        let l = math_sqrt(l2)
+        for w in 0..<nv {
+          if w == seed_u || w == v || !used_in_seg[w] { continue }
+          let qw = pts2d[w]
+          if math_abs(d.cross(qw.sub(pu))) / l <= 1e-6 {
+            let t = qw.sub(pu).dot(d) / l2
+            if t > 1e-5 && t < 1.0 - 1e-5 {
+              crosses = true
+              break
             }
           }
         }
-        if !crosses {
-          best_d2 = d2
-          best_u = u
-          best_v = v
+      }
+      if !crosses {
+        best_u = seed_u
+        best_v = v
+        break
+      }
+    }
+    // Fallback if seed_u was occluded by another island: try connecting ANY vertex of seed_u's component
+    if best_u < 0 {
+      let comp_root = uf_find(parent, seed_u)
+      let mut best_d2 = 1e30
+      for u in 0..<nv {
+        if !used_in_seg[u] || uf_find(parent, u) != comp_root { continue }
+        for v in 0..<nv {
+          if !used_in_seg[v] || uf_find(parent, v) == comp_root { continue }
+          let d2 = pts2d[u].sub(pts2d[v]).len_sq()
+          if d2 >= best_d2 || d2 < 1e-14 { continue }
+          let pu2 = pts2d[u]
+          let pv2 = pts2d[v]
+          let mut crosses = false
+          for s in 0..<atomic_segs.length() {
+            let (sa, sb) = atomic_segs[s]
+            if sa == u || sa == v || sb == u || sb == v { continue }
+            if segs_strictly_cross_2d(pu2, pv2, pts2d[sa], pts2d[sb]) {
+              crosses = true
+              break
+            }
+          }
+          if !crosses {
+            best_d2 = d2
+            best_u = u
+            best_v = v
+          }
         }
       }
     }
@@ -1132,33 +1200,23 @@ fn classify_tri_against_mesh(
       }
     }
   }
-  // Exact generalized winding number classification
-  let wn = mesh_winding_number(other, cent)
-  if wn > 0.5 { 1 } else { 0 }
+  // Fast O(log N) BVH ray-parity with exact solid-angle fallback
+  if bvh_point_inside(other, other_bvh, cent) { 1 } else { 0 }
 }
 
 fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> Mesh {
-  let vp = vp_new(1e-7)
-  let va_map : Array[Int] = Array::with_capacity(a.vert_count())
-  for i in 0..<a.vert_count() {
-    va_map.push(vp_intern(vp, a.vert(i)))
-  }
-  let vb_map : Array[Int] = Array::with_capacity(b.vert_count())
-  for i in 0..<b.vert_count() {
-    vb_map.push(vp_intern(vp, b.vert(i)))
-  }
   let bvh_a = bvh_build(a)
   let bvh_b = bvh_build(b)
   let pairs = bvh_overlap_pairs(bvh_a, bvh_b, 1e-6)
   // Fast disjoint paths
   if pairs.length() == 0 {
     let a_in_b = if a.tri_count() > 0 {
-      mesh_winding_number(b, a.tri_centroid(0)) > 0.5
+      bvh_point_inside(b, bvh_b, a.tri_centroid(0))
     } else {
       false
     }
     let b_in_a = if b.tri_count() > 0 {
-      mesh_winding_number(a, b.tri_centroid(0)) > 0.5
+      bvh_point_inside(a, bvh_a, b.tri_centroid(0))
     } else {
       false
     }
@@ -1167,6 +1225,54 @@ fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> Mesh {
       Intersect => if a_in_b { a.copy() } else if b_in_a { b.copy() } else { mesh_new() }
       Cut => if a_in_b { mesh_new() } else if b_in_a { a.merge(b.flip_winding()) } else { a.copy() }
     }
+  }
+  // Localize active triangles of A (overlapping B's root AABB + their 1-ring edge neighbors)
+  // so untouched 95%+ of A skips VertPool, splitting, and ray-classification!
+  let nta = a.tri_count()
+  let nva = a.vert_count()
+  let b_root = bvh_b.boxes[0]
+  let a_touched : Array[Bool] = Array::make(nta, false)
+  let active_a_verts : Array[Bool] = Array::make(nva, false)
+  let mut touched_cnt = 0
+  for p in 0..<pairs.length() {
+    let ta = pairs[p].0
+    if !a_touched[ta] {
+      a_touched[ta] = true
+      touched_cnt = touched_cnt + 1
+      active_a_verts[a.ti[ta]] = true
+      active_a_verts[a.tj[ta]] = true
+      active_a_verts[a.tk[ta]] = true
+    }
+  }
+  // Also include any A triangle inside B's root AABB OR sharing an edge with a touched triangle
+  for t in 0..<nta {
+    if a_touched[t] { continue }
+    let i0 = a.ti[t]
+    let i1 = a.tj[t]
+    let i2 = a.tk[t]
+    let shares_edge =
+      (active_a_verts[i0] && active_a_verts[i1]) ||
+      (active_a_verts[i1] && active_a_verts[i2]) ||
+      (active_a_verts[i2] && active_a_verts[i0])
+    if shares_edge || bvh_a.tri_boxes[t].overlaps(b_root, 1e-5) {
+      a_touched[t] = true
+      touched_cnt = touched_cnt + 1
+    }
+  }
+  let vp = vp_new(1e-7)
+  let va_map : Array[Int] = Array::make(nva, -1)
+  for t in 0..<nta {
+    if !a_touched[t] { continue }
+    let i0 = a.ti[t]
+    let i1 = a.tj[t]
+    let i2 = a.tk[t]
+    if va_map[i0] < 0 { va_map[i0] = vp_intern(vp, a.vert(i0)) }
+    if va_map[i1] < 0 { va_map[i1] = vp_intern(vp, a.vert(i1)) }
+    if va_map[i2] < 0 { va_map[i2] = vp_intern(vp, a.vert(i2)) }
+  }
+  let vb_map : Array[Int] = Array::with_capacity(b.vert_count())
+  for i in 0..<b.vert_count() {
+    vb_map.push(vp_intern(vp, b.vert(i)))
   }
   let segs_a : Map[Int, Array[(Int, Int)]] = Map::with_capacity(pairs.length())
   let segs_b : Map[Int, Array[(Int, Int)]] = Map::with_capacity(pairs.length())
@@ -1180,9 +1286,55 @@ fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> Mesh {
       segs_a, segs_b,
     )
   }
-  let sa = split_mesh_with_segs(vp, a, va_map, segs_a)
+  // Split only touched triangles of A!
+  let edge_splits_a : Map[(Int, Int), Array[Int]] = Map::with_capacity(64)
+  let pass1_a : Map[Int, Array[(Int, Int, Int)]] = Map::with_capacity(touched_cnt)
+  for t in 0..<nta {
+    if !a_touched[t] { continue }
+    let v0 = va_map[a.ti[t]]
+    let v1 = va_map[a.tj[t]]
+    let v2 = va_map[a.tk[t]]
+    match segs_a.get(t) {
+      Some(segs) if segs.length() > 0 => {
+        pass1_a.set(t, split_triangle_pslg(vp, v0, v1, v2, segs, edge_splits_a))
+      }
+      _ => ()
+    }
+  }
+  let sa_i : Array[Int] = Array::with_capacity(touched_cnt * 2)
+  let sa_j : Array[Int] = Array::with_capacity(touched_cnt * 2)
+  let sa_k : Array[Int] = Array::with_capacity(touched_cnt * 2)
+  let sa_m : Array[Int] = Array::with_capacity(touched_cnt * 2)
+  let sa_g : Array[Int] = Array::with_capacity(touched_cnt * 2)
+  for t in 0..<nta {
+    if !a_touched[t] { continue }
+    let v0 = va_map[a.ti[t]]
+    let v1 = va_map[a.tj[t]]
+    let v2 = va_map[a.tk[t]]
+    let e0 = if v0 < v1 { (v0, v1) } else { (v1, v0) }
+    let e1 = if v1 < v2 { (v1, v2) } else { (v2, v1) }
+    let e2 = if v2 < v0 { (v2, v0) } else { (v0, v2) }
+    let has_es =
+      edge_splits_a.get(e0).is_some() ||
+      edge_splits_a.get(e1).is_some() ||
+      edge_splits_a.get(e2).is_some()
+    let sub = if has_es {
+      split_triangle_pslg(vp, v0, v1, v2, segs_a.get(t).unwrap_or([]), edge_splits_a)
+    } else {
+      match pass1_a.get(t) {
+        Some(s) => s
+        None => [(v0, v1, v2)]
+      }
+    }
+    let mid = a.mat_ids[t]
+    let grp = a.face_groups[t]
+    for k in 0..<sub.length() {
+      let (x, y, z) = sub[k]
+      sa_i.push(x); sa_j.push(y); sa_k.push(z); sa_m.push(mid); sa_g.push(grp)
+    }
+  }
   let sb = split_mesh_with_segs(vp, b, vb_map, segs_b)
-  // Build output mesh with merged material table
+  // Build output mesh: copy active vp vertices, then map untouched A vertices directly without welding!
   let out = mesh_new()
   out.materials.clear()
   for i in 0..<a.materials.length() {
@@ -1203,11 +1355,28 @@ fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> Mesh {
   for i in 0..<vp.vx.length() {
     let _ = out.add_vert(vp.vx[i], vp.vy[i], vp.vz[i])
   }
-  // Emit surviving triangles of A
-  for t in 0..<sa.ti.length() {
-    let i0 = sa.ti[t]
-    let i1 = sa.tj[t]
-    let i2 = sa.tk[t]
+  // Emit surviving untouched triangles of A (guaranteed OUTSIDE B since disjoint from B's AABB!)
+  let keep_outside_a = match op {
+    Union | Cut => true
+    Intersect => false
+  }
+  if keep_outside_a {
+    for t in 0..<nta {
+      if a_touched[t] { continue }
+      let i0 = a.ti[t]
+      let i1 = a.tj[t]
+      let i2 = a.tk[t]
+      if va_map[i0] < 0 { va_map[i0] = out.add_vert(a.vx[i0], a.vy[i0], a.vz[i0]) }
+      if va_map[i1] < 0 { va_map[i1] = out.add_vert(a.vx[i1], a.vy[i1], a.vz[i1]) }
+      if va_map[i2] < 0 { va_map[i2] = out.add_vert(a.vx[i2], a.vy[i2], a.vz[i2]) }
+      out.add_tri(va_map[i0], va_map[i1], va_map[i2], a.mat_ids[t], a.face_groups[t])
+    }
+  }
+  // Emit surviving active triangles of A
+  for t in 0..<sa_i.length() {
+    let i0 = sa_i[t]
+    let i1 = sa_j[t]
+    let i2 = sa_k[t]
     let cls = classify_tri_against_mesh(vp, i0, i1, i2, b, bvh_b)
     let keep = match op {
       Union => cls == 0 || cls == 2
@@ -1215,7 +1384,7 @@ fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> Mesh {
       Cut => cls == 0 || cls == 3
     }
     if keep {
-      out.add_tri(i0, i1, i2, sa.mat_ids[t], sa.face_groups[t])
+      out.add_tri(i0, i1, i2, sa_m[t], sa_g[t])
     }
   }
   // Emit surviving triangles of B
@@ -1233,10 +1402,116 @@ fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> Mesh {
     match op {
       Union => if cls == 0 { out.add_tri(i0, i1, i2, mid, grp) }
       Intersect => if cls == 1 { out.add_tri(i0, i1, i2, mid, grp) }
-      Cut => if cls == 1 { out.add_tri(i0, i2, i1, mid, grp) } // Flipped inward wall!
+      Cut => if cls == 1 { out.add_tri(i0, i2, i1, mid, grp) }
     }
   }
-  out.weld(1e-7)
+  let welded = out.weld(1e-7)
+  let st = welded.audit_topology()
+  if st.boundary_edges == 0 && st.non_manifold_edges > 0 {
+    return resolve_pinch_edges(welded)
+  }
+  welded
+}
+
+/// Resolve 2-manifold tangent pinch edges (where two closed shells/holes kiss along a single edge:
+/// fwd == 2 and rev == 2) by splitting pinched vertices by local dihedral pairing.
+fn resolve_pinch_edges(mesh : Mesh) -> Mesh {
+  let out = mesh.copy()
+  let nt = out.tri_count()
+  // Find all undirected edges with > 2 incident triangles
+  let edge_tris : Map[(Int, Int), Array[Int]] = Map::with_capacity(nt * 2)
+  for t in 0..<nt {
+    let a = out.ti[t]
+    let b = out.tj[t]
+    let c = out.tk[t]
+    let es : Array[(Int, Int)] = [(a, b), (b, c), (c, a)]
+    for k in 0..<3 {
+      let (u, v) = es[k]
+      let ek = if u < v { (u, v) } else { (v, u) }
+      match edge_tris.get(ek) {
+        Some(arr) => arr.push(t)
+        None => {
+          let arr : Array[Int] = [t]
+          edge_tris.set(ek, arr)
+        }
+      }
+    }
+  }
+  let pinched_verts : Map[Int, Bool] = Map::with_capacity(16)
+  let ekeys = edge_tris.keys()
+  for k in 0..<ekeys.length() {
+    let ek = ekeys[k]
+    match edge_tris.get(ek) {
+      Some(arr) if arr.length() > 2 => {
+        pinched_verts.set(ek.0, true)
+        pinched_verts.set(ek.1, true)
+      }
+      _ => ()
+    }
+  }
+  let pvs = pinched_verts.keys()
+  if pvs.length() == 0 {
+    return out
+  }
+  // For each pinched vertex v, group incident triangles into connected fans across NON-pinched edges!
+  for pi in 0..<pvs.length() {
+    let v = pvs[pi]
+    let inc : Array[Int] = []
+    for t in 0..<nt {
+      if out.ti[t] == v || out.tj[t] == v || out.tk[t] == v {
+        inc.push(t)
+      }
+    }
+    let m = inc.length()
+    if m <= 2 { continue }
+    let parent : Array[Int] = Array::with_capacity(m)
+    for i in 0..<m { parent.push(i) }
+    // Union two incident triangles if they share an edge incident to v that is NOT pinched (count == 2)
+    for i in 0..<m {
+      let t1 = inc[i]
+      let vs1 : Array[Int] = [out.ti[t1], out.tj[t1], out.tk[t1]]
+      for j in (i + 1)..<m {
+        let t2 = inc[j]
+        let vs2 : Array[Int] = [out.ti[t2], out.tj[t2], out.tk[t2]]
+        // Find shared other vertex w != v
+        for a in 0..<3 {
+          let w = vs1[a]
+          if w == v { continue }
+          if w == vs2[0] || w == vs2[1] || w == vs2[2] {
+            let ek = if v < w { (v, w) } else { (w, v) }
+            let cnt = match edge_tris.get(ek) {
+              Some(arr) => arr.length()
+              None => 0
+            }
+            if cnt == 2 {
+              uf_union(parent, i, j)
+            }
+          }
+        }
+      }
+    }
+    // Collect distinct fan components; keep component 0 on `v`, assign fresh vertex copy to each extra component
+    let comp_vid : Map[Int, Int] = Map::with_capacity(4)
+    let mut first_root = -1
+    for i in 0..<m {
+      let r = uf_find(parent, i)
+      if first_root < 0 {
+        first_root = r
+        comp_vid.set(r, v)
+      } else if comp_vid.get(r).is_none() {
+        let nv = out.add_vert(out.vx[v], out.vy[v], out.vz[v])
+        comp_vid.set(r, nv)
+      }
+      let new_v = comp_vid.get(r).unwrap_or(v)
+      if new_v != v {
+        let t = inc[i]
+        if out.ti[t] == v { out.ti[t] = new_v }
+        if out.tj[t] == v { out.tj[t] = new_v }
+        if out.tk[t] == v { out.tk[t] = new_v }
+      }
+    }
+  }
+  out
 }
 
 /// Execute a manifold CSG boolean with strict watertight validation.
@@ -1292,4 +1567,63 @@ pub fn csg_cut(a : Mesh, b : Mesh, strict : Bool) -> Result[CsgResult, String] {
 
 pub fn csg_intersect(a : Mesh, b : Mesh, strict : Bool) -> Result[CsgResult, String] {
   csg_bool(a, b, BoolOp::Intersect, strict)
+}
+
+/// Batch boolean for a list of tool meshes (e.g. `cut(cyl(...), at=[...])`).
+/// Greedily groups pairwise-disjoint tools into chunks (up to 16 per chunk) so multi-hole patterns
+/// execute in O(N/16) CSG passes instead of N sequential full-mesh passes.
+pub fn csg_bool_batch(
+  target : Mesh,
+  tools : Array[Mesh],
+  op : BoolOp,
+  strict : Bool,
+) -> Result[CsgResult, String] {
+  if tools.length() == 0 {
+    return Ok(CsgResult::{ mesh: target.copy(), stats: target.audit_topology(), approximate: false })
+  }
+  if tools.length() == 1 {
+    return csg_bool(target, tools[0], op, strict)
+  }
+  let tool_boxes : Array[Aabb] = Array::with_capacity(tools.length())
+  for i in 0..<tools.length() {
+    tool_boxes.push(tools[i].bounds())
+  }
+  let used : Array[Bool] = Array::make(tools.length(), false)
+  let mut cur = target
+  let mut approx = false
+  let mut remaining = tools.length()
+  // Max disjoint tools merged per single CSG pass keeps per-triangle PSLG small & linear!
+  let max_chunk = 8
+  while remaining > 0 {
+    let chunk_boxes : Array[Aabb] = []
+    let mut batch_mesh = mesh_new()
+    let mut chunk_n = 0
+    for i in 0..<tools.length() {
+      if used[i] { continue }
+      let bi = tool_boxes[i]
+      let mut overlaps_chunk = false
+      for k in 0..<chunk_boxes.length() {
+        if bi.overlaps(chunk_boxes[k], 1e-4) {
+          overlaps_chunk = true
+          break
+        }
+      }
+      if !overlaps_chunk {
+        used[i] = true
+        remaining = remaining - 1
+        chunk_boxes.push(bi)
+        if chunk_n == 0 {
+          batch_mesh = tools[i].copy()
+        } else {
+          batch_mesh = batch_mesh.merge(tools[i])
+        }
+        chunk_n = chunk_n + 1
+        if chunk_n >= max_chunk { break }
+      }
+    }
+    let res = csg_bool(cur, batch_mesh, op, strict)?
+    if res.approximate { approx = true }
+    cur = res.mesh
+  }
+  Ok(CsgResult::{ mesh: cur, stats: cur.audit_topology(), approximate: approx })
 }

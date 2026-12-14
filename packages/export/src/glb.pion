@@ -31,6 +31,16 @@ fn fmt_f(v : Double) -> String {
   clean.to_string()
 }
 
+/// IEC 61966-2-1 sRGB -> Linear RGB conversion required by glTF 2.0 baseColorFactor / emissiveFactor.
+fn srgb_to_linear(c : Double) -> Double {
+  let x = geom::clamp_d(c, 0.0, 1.0)
+  if x <= 0.04045 {
+    x / 12.92
+  } else {
+    math_pow((x + 0.055) / 1.055, 2.4)
+  }
+}
+
 struct GlbBufferView {
   byte_offset : Int
   byte_length : Int
@@ -301,7 +311,7 @@ pub fn export_scene_glb(
     js.write_string("{\"name\":")
     js.write_string(json_str_glb(m.name))
     js.write_string(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
-    js.write_string(fmt_f(m.r) + "," + fmt_f(m.g) + "," + fmt_f(m.b) + ",1.0")
+    js.write_string(fmt_f(srgb_to_linear(m.r)) + "," + fmt_f(srgb_to_linear(m.g)) + "," + fmt_f(srgb_to_linear(m.b)) + ",1.0")
     js.write_string("],\"metallicFactor\":")
     js.write_string(fmt_f(m.metallic))
     js.write_string(",\"roughnessFactor\":")
@@ -309,7 +319,7 @@ pub fn export_scene_glb(
     js.write_string("}")
     if m.emissive_r > 1e-6 || m.emissive_g > 1e-6 || m.emissive_b > 1e-6 {
       js.write_string(",\"emissiveFactor\":[")
-      js.write_string(fmt_f(m.emissive_r) + "," + fmt_f(m.emissive_g) + "," + fmt_f(m.emissive_b))
+      js.write_string(fmt_f(srgb_to_linear(m.emissive_r)) + "," + fmt_f(srgb_to_linear(m.emissive_g)) + "," + fmt_f(srgb_to_linear(m.emissive_b)))
       js.write_string("]")
     }
     js.write_string(",\"doubleSided\":false}")

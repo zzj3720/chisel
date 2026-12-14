@@ -14,16 +14,33 @@ pub struct RenderMesh {
   pub mat_ranges : Array[(Int, Int, Int)] // (mat_id, index_start, index_count)
 }
 
-/// Build crease-angle-aware smooth/hard normals and box-projected UVs (world-unit scale).
+/// Compute corner interior angle (in radians) of triangle `t` at vertex `vid`.
+fn tri_corner_angle(mesh : Mesh, t : Int, vid : Int) -> Double {
+  let i0 = mesh.ti[t]
+  let i1 = mesh.tj[t]
+  let i2 = mesh.tk[t]
+  let (p, a, b) = if i0 == vid {
+    (mesh.vert(i0), mesh.vert(i1), mesh.vert(i2))
+  } else if i1 == vid {
+    (mesh.vert(i1), mesh.vert(i2), mesh.vert(i0))
+  } else {
+    (mesh.vert(i2), mesh.vert(i0), mesh.vert(i1))
+  }
+  let u = a.sub(p).norm()
+  let v = b.sub(p).norm()
+  math_acos(clamp_d(u.dot(v), -1.0, 1.0))
+}
+
+/// Build crease-angle-aware smooth/hard normals (angle-weighted so split CSG cylinders shade seamlessly!)
+/// and box-projected UVs (world-unit scale).
 /// `crease_deg` controls smooth vs sharp edges (default 35 deg: smooth cylinders/spheres/fillets, crisp hard-surface chamfers).
 /// If `to_yup` is true, transforms positions and normals via Z-up -> Y-up RotX(-90 deg).
 pub fn build_render_mesh(mesh : Mesh, crease_deg : Double, to_yup : Bool) -> RenderMesh {
   let nt = mesh.tri_count()
   let nv = mesh.vert_count()
   let cos_thresh = math_cos(crease_deg * DEG2RAD)
-  // Precompute per-triangle face normals & areas
+  // Precompute per-triangle face normals
   let t_norm : Array[Vec3] = Array::with_capacity(nt)
-  let t_area : Array[Double] = Array::with_capacity(nt)
   let v_tris : Array[Array[Int]] = Array::with_capacity(nv)
   for _ in 0..<nv {
     v_tris.push(Array::with_capacity(8))
@@ -33,10 +50,8 @@ pub fn build_render_mesh(mesh : Mesh, crease_deg : Double, to_yup : Bool) -> Ren
     let len = cr.len()
     if len > 1e-15 {
       t_norm.push(cr.scale(1.0 / len))
-      t_area.push(len * 0.5)
     } else {
       t_norm.push(Vec3::{ x: 0.0, y: 0.0, z: 1.0 })
-      t_area.push(0.0)
     }
     v_tris[mesh.ti[t]].push(t)
     v_tris[mesh.tj[t]].push(t)
@@ -79,14 +94,15 @@ pub fn build_render_mesh(mesh : Mesh, crease_deg : Double, to_yup : Bool) -> Ren
       let corners : Array[Int] = [mesh.ti[t], mesh.tj[t], mesh.tk[t]]
       for c in 0..<3 {
         let vid = corners[c]
-        // Accumulate area-weighted smooth normal from incident triangles within crease angle
-        let mut sn = fn_.scale(max_d(t_area[t], 1e-12))
+        // Accumulate angle-weighted smooth normal from incident triangles within crease angle
+        // (eliminates shading seams when CSG splits a curved face into unequal-area triangles!)
+        let mut sn = fn_.scale(max_d(tri_corner_angle(mesh, t, vid), 1e-6))
         let inc = v_tris[vid]
         for j in 0..<inc.length() {
           let ot = inc[j]
           if ot == t { continue }
           if fn_.dot(t_norm[ot]) >= cos_thresh {
-            sn = sn.add(t_norm[ot].scale(max_d(t_area[ot], 1e-12)))
+            sn = sn.add(t_norm[ot].scale(max_d(tri_corner_angle(mesh, ot, vid), 1e-6)))
           }
         }
         let n_zup = sn.norm()

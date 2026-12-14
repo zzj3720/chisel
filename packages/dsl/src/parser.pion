@@ -11,6 +11,7 @@ pub enum Expr {
   EIdent(String)
   ETuple(Array[Expr])
   EList(Array[Expr])
+  EListComp(Expr, String, Expr)
   ENeg(Expr)
   EBin(String, Expr, Expr)
   ECall(String, Array[CallArg])
@@ -208,8 +209,35 @@ fn parse_primary(self : Parser) -> Result[Expr, String] {
       }
       while true {
         p_skip_nl(self)
-        items.push(parse_expr(self)?)
+        let first_item = parse_expr(self)?
         p_skip_nl(self)
+        // Check list comprehension: `[expr for var in iterable]`
+        if items.length() == 0 {
+          match p_cur(self).kind {
+            TIdent(kw) if kw == "for" => {
+              let _ = p_adv(self)
+              let var_name = match p_cur(self).kind {
+                TIdent(vn) => { let _ = p_adv(self); vn }
+                _ => return Err("line " + p_cur(self).line.to_string() + ": expected loop variable after `for`")
+              }
+              match p_cur(self).kind {
+                TIdent(ikw) if ikw == "in" => { let _ = p_adv(self) }
+                _ => return Err("line " + p_cur(self).line.to_string() + ": expected `in` in list comprehension")
+              }
+              let iter_expr = parse_expr(self)?
+              p_skip_nl(self)
+              match p_cur(self).kind {
+                TRBracket => {
+                  let _ = p_adv(self)
+                  return Ok(Expr::EListComp(first_item, var_name, iter_expr))
+                }
+                _ => return Err("line " + p_cur(self).line.to_string() + ": expected `]` closing list comprehension")
+              }
+            }
+            _ => ()
+          }
+        }
+        items.push(first_item)
         match p_cur(self).kind {
           TComma => {
             let _ = p_adv(self)
@@ -263,6 +291,11 @@ fn parse_mul(self : Parser) -> Result[Expr, String] {
         let _ = p_adv(self)
         let rhs = parse_unary(self)?
         lhs = Expr::EBin("/", lhs, rhs)
+      }
+      TPercent => {
+        let _ = p_adv(self)
+        let rhs = parse_unary(self)?
+        lhs = Expr::EBin("%", lhs, rhs)
       }
       _ => break
     }

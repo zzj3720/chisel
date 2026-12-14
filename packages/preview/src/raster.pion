@@ -144,7 +144,7 @@ fn render_viewport(
       // PBR-inspired diffuse/specular parameters
       let rough = geom::clamp_d(mat.roughness, 0.06, 1.0)
       let metal = geom::clamp_d(mat.metallic, 0.0, 1.0)
-      let shininess = geom::clamp_d(2.0 / (rough * rough) - 2.0, 4.0, 180.0)
+      let spec_pow_high = rough < 0.38
       let spec_strength = geom::lerp_d(0.06 + (1.0 - rough) * 0.22, 0.95, metal)
       let spec_r = geom::lerp_d(1.0, mat.r, metal)
       let spec_g = geom::lerp_d(1.0, mat.g, metal)
@@ -223,9 +223,19 @@ fn render_viewport(
               let ndv = geom::max_d(0.0, nnx * view_dir.x + nny * view_dir.y + nnz * view_dir.z)
               let ndh_k = geom::max_d(0.0, nnx * h_key.x + nny * h_key.y + nnz * h_key.z)
               let ndh_f = geom::max_d(0.0, nnx * h_fill.x + nny * h_fill.y + nnz * h_fill.z)
-              let sp_k = math_pow(ndh_k, shininess) * spec_strength * (0.25 + 0.75 * ndl_k)
-              let sp_f = math_pow(ndh_f, shininess * 0.5) * spec_strength * 0.28 * ndl_f
-              let rim = math_pow(1.0 - ndv, 3.0) * 0.22 * geom::max_d(0.2, nnx * l_rim.x + nny * l_rim.y + nnz * l_rim.z + 0.5)
+              // Fast branchless integer-power Blinn-Phong (0 libm pow calls per pixel!)
+              let k2 = ndh_k * ndh_k
+              let k4 = k2 * k2
+              let k8 = k4 * k4
+              let k16 = k8 * k8
+              let sp_k_base = if spec_pow_high { k16 * k16 } else { k8 }
+              let f2 = ndh_f * ndh_f
+              let f4 = f2 * f2
+              let f8 = f4 * f4
+              let sp_k = sp_k_base * spec_strength * (0.25 + 0.75 * ndl_k)
+              let sp_f = f8 * spec_strength * 0.28 * ndl_f
+              let rim_t = 1.0 - ndv
+              let rim = rim_t * rim_t * rim_t * 0.22 * geom::max_d(0.2, nnx * l_rim.x + nny * l_rim.y + nnz * l_rim.z + 0.5)
               let lr = (amb_r + ndl_k * 0.88 + ndl_f * 0.28) * diff_scale * mat.r +
                 (sp_k * 1.05 + sp_f * 0.8 + rim) * spec_r + mat.emissive_r
               let lg = (amb_g + ndl_k * 0.86 + ndl_f * 0.31) * diff_scale * mat.g +
@@ -303,13 +313,13 @@ fn render_viewport(
         r = r * shade
         g = g * shade
         b = b * shade
-        // Simple filmic tone curve + gamma 2.2
+        // Simple filmic tone curve + fast hardware sqrt gamma (~2.0)
         r = r / (1.0 + r * 0.35)
         g = g / (1.0 + g * 0.35)
         b = b / (1.0 + b * 0.35)
-        r = math_pow(geom::clamp_d(r, 0.0, 1.0), 0.4545)
-        g = math_pow(geom::clamp_d(g, 0.0, 1.0), 0.4545)
-        b = math_pow(geom::clamp_d(b, 0.0, 1.0), 0.4545)
+        r = math_sqrt(geom::clamp_d(r, 0.0, 1.0))
+        g = math_sqrt(geom::clamp_d(g, 0.0, 1.0))
+        b = math_sqrt(geom::clamp_d(b, 0.0, 1.0))
       }
       let out_off = (out_row + vx0 + px) * 3
       rgb[out_off] = geom::clamp_d(r * 255.0 + 0.5, 0.0, 255.0).to_int().to_byte()
