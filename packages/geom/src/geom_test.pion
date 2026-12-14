@@ -1,0 +1,228 @@
+///| Unit & regression tests for Chisel `geom` kernel:
+///| primitives, topological invariants, CSG booleans (incl. coplanar & multi-hole), bevel, shell, extrude, revolve.
+
+test "primitives are watertight manifolds with exact volumes" {
+  let b = prim_box(4.0, 2.0, 1.0)
+  let sb = b.audit_topology()
+  debug_assert(sb.is_watertight, "box must be watertight")
+  debug_assert(sb.boundary_edges == 0, "box boundary=0")
+  debug_assert(sb.non_manifold_edges == 0, "box non_manifold=0")
+  debug_assert(sb.genus == 0, "box genus=0")
+  debug_assert(math_abs(sb.signed_volume - 8.0) < 1e-6, "box volume=8.0")
+
+  let c = prim_cyl(1.0, 2.0, 32)
+  let sc = c.audit_topology()
+  debug_assert(sc.is_watertight, "cyl watertight")
+  debug_assert(sc.genus == 0, "cyl genus=0")
+  debug_assert(math_abs(sc.signed_volume - 2.0 * PI) < 0.05, "cyl volume")
+
+  let co = prim_cone(1.0, 3.0, 32)
+  let sco = co.audit_topology()
+  debug_assert(sco.is_watertight, "cone watertight")
+  debug_assert(math_abs(sco.signed_volume - PI) < 0.05, "cone volume")
+
+  let sp = prim_sphere(1.0, 32, 24)
+  let ssp = sp.audit_topology()
+  debug_assert(ssp.is_watertight, "sphere watertight")
+  debug_assert(ssp.genus == 0, "sphere genus=0")
+  debug_assert(math_abs(ssp.signed_volume - (4.0 / 3.0 * PI)) < 0.06, "sphere volume")
+
+  let tor = prim_torus(2.0, 0.5, 48, 24)
+  let stor = tor.audit_topology()
+  debug_assert(stor.is_watertight, "torus watertight")
+  debug_assert(stor.is_positive_volume, "torus positive volume")
+  debug_assert(stor.genus == 1, "torus genus=1")
+  let expected_tor_vol = 2.0 * PI * PI * 2.0 * 0.25
+  debug_assert(math_abs(stor.signed_volume - expected_tor_vol) < 0.2, "torus volume")
+}
+
+test "concave extrude and revolve are watertight" {
+  // L-shaped concave 2D polygon
+  let l_pts : Array[Vec2] = [
+    vec2(0.0, 0.0),
+    vec2(3.0, 0.0),
+    vec2(3.0, 1.0),
+    vec2(1.0, 1.0),
+    vec2(1.0, 3.0),
+    vec2(0.0, 3.0),
+  ]
+  let ext = prim_extrude(l_pts, 2.0)
+  let se = ext.audit_topology()
+  debug_assert(se.is_watertight, "L-extrude watertight")
+  debug_assert(math_abs(se.signed_volume - 10.0) < 1e-6, "L-extrude volume=10")
+
+  // Stepped shaft revolve profile
+  let prof : Array[Vec2] = [
+    vec2(0.0, 0.0),
+    vec2(1.0, 0.0),
+    vec2(1.0, 1.0),
+    vec2(0.5, 1.0),
+    vec2(0.5, 2.0),
+    vec2(0.0, 2.0),
+  ]
+  let rev = prim_revolve(prof, 32)
+  let sr = rev.audit_topology()
+  debug_assert(sr.is_watertight, "revolve watertight")
+  debug_assert(sr.genus == 0, "revolve genus=0")
+  debug_assert(sr.signed_volume > 3.5 && sr.signed_volume < 4.2, "revolve volume")
+}
+
+test "csg union, cut, intersect on overlapping boxes" {
+  let a = prim_box(2.0, 2.0, 2.0)
+  let b = op_move(prim_box(2.0, 2.0, 2.0), 1.0, 0.0, 0.0)
+  let u = match csg_union(a, b, true) {
+    Ok(r) => r
+    Err(e) => panic("union failed: " + e)
+  }
+  debug_assert(u.stats.is_watertight, "union watertight")
+  debug_assert(math_abs(u.stats.signed_volume - 12.0) < 1e-5, "union vol=12")
+
+  let c = match csg_cut(a, b, true) {
+    Ok(r) => r
+    Err(e) => panic("cut failed: " + e)
+  }
+  debug_assert(c.stats.is_watertight, "cut watertight")
+  debug_assert(math_abs(c.stats.signed_volume - 4.0) < 1e-5, "cut vol=4")
+
+  let ix = match csg_intersect(a, b, true) {
+    Ok(r) => r
+    Err(e) => panic("intersect failed: " + e)
+  }
+  debug_assert(ix.stats.is_watertight, "intersect watertight")
+  debug_assert(math_abs(ix.stats.signed_volume - 4.0) < 1e-5, "intersect vol=4")
+}
+
+test "csg through-hole cylinder cut in box (island hole in single face, genus 1)" {
+  let plate = prim_box(4.0, 2.0, 0.4)
+  let hole = prim_cyl(0.5, 1.0, 24)
+  let res = match csg_cut(plate, hole, true) {
+    Ok(r) => r
+    Err(e) => panic("through-hole cut failed: " + e)
+  }
+  debug_assert(res.stats.is_watertight, "through-hole watertight")
+  debug_assert(res.stats.genus == 1, "through-hole genus=1")
+  let expected = 4.0 * 2.0 * 0.4 - 0.4 * (24.0 * 0.5 * 0.25 * math_sin(TWO_PI / 24.0))
+  debug_assert(math_abs(res.stats.signed_volume - expected) < 1e-4, "through-hole volume exact")
+}
+
+test "csg coplanar flush box union and flush through-cut" {
+  // Two boxes stacked flush with on() (exact coplanar Z interface!)
+  let base = prim_box(2.0, 2.0, 1.0)
+  let top = op_on(prim_box(1.0, 1.0, 1.0), base, 0.0)
+  let u = match csg_union(base, top, true) {
+    Ok(r) => r
+    Err(e) => panic("coplanar union failed: " + e)
+  }
+  debug_assert(u.stats.is_watertight, "coplanar union watertight")
+  debug_assert(math_abs(u.stats.signed_volume - 5.0) < 1e-5, "coplanar union vol=5")
+
+  // Flush through-hole of exact same height (top and bottom faces coplanar!)
+  let plate = prim_box(4.0, 4.0, 1.0)
+  let peg = prim_box(1.0, 1.0, 1.0)
+  let c = match csg_cut(plate, peg, true) {
+    Ok(r) => r
+    Err(e) => panic("coplanar flush cut failed: " + e)
+  }
+  debug_assert(c.stats.is_watertight, "coplanar flush cut watertight")
+  debug_assert(c.stats.genus == 1, "coplanar flush cut genus=1")
+  debug_assert(math_abs(c.stats.signed_volume - 15.0) < 1e-5, "coplanar flush cut vol=15")
+}
+
+test "csg multi-hole flange (5 holes)" {
+  let mut flange = prim_box(4.0, 2.0, 0.4)
+  let center_hole = prim_cyl(0.5, 1.0, 24)
+  flange = match csg_cut(flange, center_hole, true) {
+    Ok(r) => r.mesh
+    Err(e) => panic("center cut failed: " + e)
+  }
+  let offsets : Array[(Double, Double)] = [
+    (-1.4, -0.5),
+    (-1.4, 0.5),
+    (1.4, -0.5),
+    (1.4, 0.5),
+  ]
+  for i in 0..<offsets.length() {
+    let (ox, oy) = offsets[i]
+    let bolt = op_move(prim_cyl(0.2, 1.0, 16), ox, oy, 0.0)
+    flange = match csg_cut(flange, bolt, true) {
+      Ok(r) => r.mesh
+      Err(e) => panic("bolt cut " + i.to_string() + " failed: " + e)
+    }
+  }
+  let st = flange.audit_topology()
+  debug_assert(st.is_watertight, "5-hole flange watertight")
+  debug_assert(st.genus == 5, "5-hole flange genus=5")
+}
+
+test "bevel vertical, top_rim, all, and multi-segment fillet" {
+  let b = prim_box(2.0, 2.0, 2.0)
+  let bv = match op_bevel(b, EdgeSelector::Vertical, 0.2, 1) {
+    Ok(m) => m
+    Err(e) => panic("bevel vertical failed: " + e)
+  }
+  let sv = bv.audit_topology()
+  debug_assert(sv.is_watertight, "bevel vertical watertight")
+  debug_assert(sv.signed_volume < 8.0 && sv.signed_volume > 7.5, "bevel vertical volume")
+
+  let bv_arc = match op_bevel(b, EdgeSelector::Vertical, 0.2, 4) {
+    Ok(m) => m
+    Err(e) => panic("bevel vertical fillet failed: " + e)
+  }
+  debug_assert(bv_arc.audit_topology().is_watertight, "bevel fillet watertight")
+
+  let bt = match op_bevel(b, EdgeSelector::TopRim, 0.2, 1) {
+    Ok(m) => m
+    Err(e) => panic("bevel top_rim failed: " + e)
+  }
+  debug_assert(bt.audit_topology().is_watertight, "bevel top_rim watertight")
+
+  let ba = match op_bevel(b, EdgeSelector::All, 0.2, 1) {
+    Ok(m) => m
+    Err(e) => panic("bevel all failed: " + e)
+  }
+  let sa = ba.audit_topology()
+  debug_assert(sa.is_watertight, "bevel all watertight")
+  debug_assert(sa.genus == 0, "bevel all genus=0")
+}
+
+test "shell open top creates watertight hollow box" {
+  let b = prim_box(2.0, 2.0, 2.0)
+  let sh = match op_shell(b, 0.2, FaceSelector::TopFace) {
+    Ok(m) => m
+    Err(e) => panic("shell failed: " + e)
+  }
+  let st = sh.audit_topology()
+  debug_assert(st.is_watertight, "shell watertight")
+  // Outer 2x2x2 = 8.0, inner cavity 1.6x1.6x1.8 = 4.608, wall vol = 3.392
+  debug_assert(math_abs(st.signed_volume - 3.392) < 1e-4, "shell volume exact")
+}
+
+test "stress: beveled housing + shell + multi-cut + cross-cylinder union" {
+  // Bevel vertical corners with 3-segment fillet, shell open top, then drill side port!
+  let body = match op_bevel(prim_box(4.0, 3.0, 2.0), EdgeSelector::Vertical, 0.35, 3) {
+    Ok(m) => m
+    Err(e) => panic("bevel housing failed: " + e)
+  }
+  let hollowed = match op_shell(body, 0.25, FaceSelector::TopFace) {
+    Ok(m) => m
+    Err(e) => panic("shell housing failed: " + e)
+  }
+  debug_assert(hollowed.audit_topology().is_watertight, "hollowed beveled housing watertight")
+  let port = op_rot(prim_cyl(0.4, 5.0, 24), 0.0, 90.0, 0.0)
+  let ported = match csg_cut(hollowed, port, true) {
+    Ok(r) => r
+    Err(e) => panic("port cut failed: " + e)
+  }
+  debug_assert(ported.stats.is_watertight, "ported housing watertight")
+  debug_assert(ported.stats.genus == 2, "two side through-holes => genus 2")
+
+  // Crossed cylinders union (curved-on-curved intersection)
+  let c1 = prim_cyl(0.6, 3.0, 24)
+  let c2 = op_rot(prim_cyl(0.6, 3.0, 24), 90.0, 0.0, 0.0)
+  let cross = match csg_union(c1, c2, true) {
+    Ok(r) => r
+    Err(e) => panic("cross cyl union failed: " + e)
+  }
+  debug_assert(cross.stats.is_watertight, "cross cylinders watertight")
+  debug_assert(cross.stats.genus == 0, "cross cylinders genus 0")
+}

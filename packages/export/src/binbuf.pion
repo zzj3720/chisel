@@ -1,0 +1,74 @@
+///| Little-endian binary buffer builder for GLB, STL, and PNG encoders.
+
+pub struct BinBuf {
+  data : Array[Byte]
+}
+
+pub fn binbuf_new(cap : Int) -> BinBuf {
+  BinBuf::{ data: Array::with_capacity(cap) }
+}
+
+pub fn BinBuf::len(self : BinBuf) -> Int {
+  self.data.length()
+}
+
+pub fn BinBuf::push_u8(self : BinBuf, v : Int) -> Unit {
+  self.data.push((v & 0xFF).to_byte())
+}
+
+pub fn BinBuf::push_u16_le(self : BinBuf, v : Int) -> Unit {
+  self.push_u8(v & 0xFF)
+  self.push_u8((v >> 8) & 0xFF)
+}
+
+pub fn BinBuf::push_u32_le(self : BinBuf, v : Int) -> Unit {
+  self.push_u8(v & 0xFF)
+  self.push_u8((v >> 8) & 0xFF)
+  self.push_u8((v >> 16) & 0xFF)
+  self.push_u8((v >> 24) & 0xFF)
+}
+
+pub fn BinBuf::push_u32_be(self : BinBuf, v : Int) -> Unit {
+  self.push_u8((v >> 24) & 0xFF)
+  self.push_u8((v >> 16) & 0xFF)
+  self.push_u8((v >> 8) & 0xFF)
+  self.push_u8(v & 0xFF)
+}
+
+pub fn BinBuf::push_f32_le(self : BinBuf, v : Double) -> Unit {
+  let bits = v.to_float().to_bits()
+  self.push_u32_le(bits)
+}
+
+pub fn BinBuf::push_str(self : BinBuf, s : String) -> Unit {
+  for i in 0..<s.length() {
+    self.data.push(s.code_unit_at(i).to_byte())
+  }
+}
+
+pub fn BinBuf::push_bytes(self : BinBuf, bs : Bytes) -> Unit {
+  for i in 0..<bs.length() {
+    self.data.push(bs[i])
+  }
+}
+
+pub fn BinBuf::push_buf(self : BinBuf, other : BinBuf) -> Unit {
+  for i in 0..<other.data.length() {
+    self.data.push(other.data[i])
+  }
+}
+
+pub fn BinBuf::pad4(self : BinBuf, pad_byte : Int) -> Unit {
+  while (self.data.length() & 3) != 0 {
+    self.push_u8(pad_byte)
+  }
+}
+
+pub fn BinBuf::to_bytes(self : BinBuf) -> Bytes {
+  let n = self.data.length()
+  let out = Bytes::new(n)
+  for i in 0..<n {
+    out[i] = self.data[i]
+  }
+  out
+}

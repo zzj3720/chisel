@@ -1,0 +1,9 @@
+[package]
+name = "dsl"
+version = "0.1.0"
+
+[dependencies]
+geom = { workspace = true }
+inspect = { workspace = true }
+export = { workspace = true }
+preview = { workspace = true }

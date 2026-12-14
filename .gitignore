@@ -1,0 +1,6 @@
+out/
+*.glb
+*.png
+*.obj
+*.stl
+.DS_Store

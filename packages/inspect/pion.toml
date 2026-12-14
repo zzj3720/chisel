@@ -1,0 +1,6 @@
+[package]
+name = "inspect"
+version = "0.1.0"
+
+[dependencies]
+geom = { workspace = true }

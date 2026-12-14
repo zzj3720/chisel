@@ -1,0 +1,1120 @@
+///| High-level hard-surface modeling operations:
+///| - Semantic edge/face selectors (all, vertical, horizontal, top_rim, bottom_rim, outer_rim, inner_rim)
+///| - Polyhedral manifold bevel (1-edge, 2-edge mitered, 3+-edge corner patch, multi-segment fillets)
+///| - Constant-thickness hollow shell with open-face rim stitching
+///| - Transform, mirror, linear/radial pattern arrays, and relational placement (on, align, center)
+
+pub enum EdgeSelector {
+  All
+  Vertical
+  Horizontal
+  TopRim
+  BottomRim
+  OuterRim
+  InnerRim
+}
+
+pub enum FaceSelector {
+  NoFace
+  TopFace
+  BottomFace
+  FrontFace
+  BackFace
+  LeftFace
+  RightFace
+}
+
+pub enum AlignMode {
+  AlignMin
+  AlignCenter
+  AlignMax
+}
+
+pub fn parse_edge_selector(name : String) -> Option[EdgeSelector] {
+  if name == "all" {
+    Some(EdgeSelector::All)
+  } else if name == "vertical" {
+    Some(EdgeSelector::Vertical)
+  } else if name == "horizontal" {
+    Some(EdgeSelector::Horizontal)
+  } else if name == "top_rim" || name == "top" {
+    Some(EdgeSelector::TopRim)
+  } else if name == "bottom_rim" || name == "bottom" {
+    Some(EdgeSelector::BottomRim)
+  } else if name == "outer_rim" || name == "outer" || name == "convex" {
+    Some(EdgeSelector::OuterRim)
+  } else if name == "inner_rim" || name == "inner" || name == "concave" {
+    Some(EdgeSelector::InnerRim)
+  } else {
+    None
+  }
+}
+
+pub fn parse_face_selector(name : String) -> Option[FaceSelector] {
+  if name == "none" || name == "" {
+    Some(FaceSelector::NoFace)
+  } else if name == "top" || name == "+z" {
+    Some(FaceSelector::TopFace)
+  } else if name == "bottom" || name == "-z" {
+    Some(FaceSelector::BottomFace)
+  } else if name == "front" || name == "-y" {
+    Some(FaceSelector::FrontFace)
+  } else if name == "back" || name == "+y" {
+    Some(FaceSelector::BackFace)
+  } else if name == "left" || name == "-x" {
+    Some(FaceSelector::LeftFace)
+  } else if name == "right" || name == "+x" {
+    Some(FaceSelector::RightFace)
+  } else {
+    None
+  }
+}
+
+/// Basic transforms
+pub fn op_move(mesh : Mesh, x : Double, y : Double, z : Double) -> Mesh {
+  mesh.transform(mat4_translate(x, y, z))
+}
+
+pub fn op_rot(mesh : Mesh, rx_deg : Double, ry_deg : Double, rz_deg : Double) -> Mesh {
+  let m = mat4_rot_z(rz_deg).mul(mat4_rot_y(ry_deg)).mul(mat4_rot_x(rx_deg))
+  mesh.transform(m)
+}
+
+pub fn op_scale(mesh : Mesh, sx : Double, sy : Double, sz : Double) -> Mesh {
+  mesh.transform(mat4_scale(sx, sy, sz))
+}
+
+/// Mirror across plane x=0 (axis=0), y=0 (axis=1), or z=0 (axis=2).
+/// Automatically preserves outward CCW winding (transform flips winding when det < 0).
+pub fn op_mirror(mesh : Mesh, axis : Int) -> Mesh {
+  if axis == 0 {
+    mesh.transform(mat4_scale(-1.0, 1.0, 1.0))
+  } else if axis == 1 {
+    mesh.transform(mat4_scale(1.0, -1.0, 1.0))
+  } else {
+    mesh.transform(mat4_scale(1.0, 1.0, -1.0))
+  }
+}
+
+/// Center mesh bounding box at origin.
+pub fn op_center(mesh : Mesh) -> Mesh {
+  let b = mesh.bounds()
+  if b.is_empty() {
+    return mesh.copy()
+  }
+  let c = b.center()
+  op_move(mesh, -c.x, -c.y, -c.z)
+}
+
+/// Relational placement: place `mesh` resting flush on top of `base` (+Z), centered in XY on `base`.
+pub fn op_on(mesh : Mesh, base : Mesh, gap : Double) -> Mesh {
+  let bm = mesh.bounds()
+  let bb = base.bounds()
+  if bm.is_empty() || bb.is_empty() {
+    return mesh.copy()
+  }
+  let cm = bm.center()
+  let cb = bb.center()
+  let dx = cb.x - cm.x
+  let dy = cb.y - cm.y
+  let dz = (bb.max_z + gap) - bm.min_z
+  op_move(mesh, dx, dy, dz)
+}
+
+/// Align `mesh` along axis (0=X, 1=Y, 2=Z) so its min/center/max equals `target`.
+pub fn op_align(mesh : Mesh, axis : Int, mode : AlignMode, target : Double) -> Mesh {
+  let b = mesh.bounds()
+  if b.is_empty() {
+    return mesh.copy()
+  }
+  let cur = if axis == 0 {
+    match mode {
+      AlignMin => b.min_x
+      AlignCenter => (b.min_x + b.max_x) * 0.5
+      AlignMax => b.max_x
+    }
+  } else if axis == 1 {
+    match mode {
+      AlignMin => b.min_y
+      AlignCenter => (b.min_y + b.max_y) * 0.5
+      AlignMax => b.max_y
+    }
+  } else {
+    match mode {
+      AlignMin => b.min_z
+      AlignCenter => (b.min_z + b.max_z) * 0.5
+      AlignMax => b.max_z
+    }
+  }
+  let d = target - cur
+  if axis == 0 {
+    op_move(mesh, d, 0.0, 0.0)
+  } else if axis == 1 {
+    op_move(mesh, 0.0, d, 0.0)
+  } else {
+    op_move(mesh, 0.0, 0.0, d)
+  }
+}
+
+/// Linear array: `count` copies stepped by (dx, dy, dz).
+pub fn op_pattern_linear(
+  mesh : Mesh,
+  count : Int,
+  dx : Double,
+  dy : Double,
+  dz : Double,
+) -> Mesh {
+  let n = max_i(count, 1)
+  let mut out = mesh.copy()
+  for i in 1..<n {
+    let f = i.to_double()
+    out = out.merge(op_move(mesh, dx * f, dy * f, dz * f))
+  }
+  out
+}
+
+/// Radial array: `count` copies around Z axis at radius `radius` (or rotating in-place if radius == 0).
+pub fn op_pattern_radial(mesh : Mesh, count : Int, radius : Double, start_deg : Double) -> Mesh {
+  let n = max_i(count, 1)
+  let mut out = mesh_new()
+  let mut first = true
+  for i in 0..<n {
+    let deg = start_deg + 360.0 * i.to_double() / n.to_double()
+    let placed = if math_abs(radius) > 1e-12 {
+      let rad = deg * DEG2RAD
+      let rot_m = op_rot(mesh, 0.0, 0.0, deg)
+      op_move(rot_m, radius * math_cos(rad), radius * math_sin(rad), 0.0)
+    } else {
+      op_rot(mesh, 0.0, 0.0, deg)
+    }
+    if first {
+      out = placed
+      first = false
+    } else {
+      out = out.merge(placed)
+    }
+  }
+  out
+}
+
+/// Solve 3x3 linear system A * x = b using Cramer's rule; returns None if singular.
+fn solve_3x3(
+  a00 : Double, a01 : Double, a02 : Double, b0 : Double,
+  a10 : Double, a11 : Double, a12 : Double, b1 : Double,
+  a20 : Double, a21 : Double, a22 : Double, b2 : Double,
+) -> Option[Vec3] {
+  let det =
+    a00 * (a11 * a22 - a12 * a21) -
+    a01 * (a10 * a22 - a12 * a20) +
+    a02 * (a10 * a21 - a11 * a20)
+  if math_abs(det) < 1e-12 {
+    return None
+  }
+  let inv = 1.0 / det
+  let x = (
+    b0 * (a11 * a22 - a12 * a21) -
+    a01 * (b1 * a22 - a12 * b2) +
+    a02 * (b1 * a21 - a11 * b2)
+  ) * inv
+  let y = (
+    a00 * (b1 * a22 - a12 * b2) -
+    b0 * (a10 * a22 - a12 * a20) +
+    a02 * (a10 * b2 - b1 * a20)
+  ) * inv
+  let z = (
+    a00 * (a11 * b2 - b1 * a21) -
+    a01 * (a10 * b2 - b1 * a20) +
+    b0 * (a10 * a21 - a11 * a20)
+  ) * inv
+  Some(Vec3::{ x, y, z })
+}
+
+/// Compute exact constant-thickness inward vertex offset from incident unique face normals.
+fn compute_vertex_offset(normals : Array[Vec3], dist : Double) -> Vec3 {
+  let uniq : Array[Vec3] = Array::with_capacity(4)
+  for i in 0..<normals.length() {
+    let n = normals[i]
+    let mut dup = false
+    for j in 0..<uniq.length() {
+      if n.dot(uniq[j]) > 0.999 {
+        dup = true
+        break
+      }
+    }
+    if !dup {
+      uniq.push(n)
+    }
+  }
+  let k = uniq.length()
+  if k == 0 {
+    return vec3_zero()
+  }
+  if k == 1 {
+    return uniq[0].scale(dist)
+  }
+  if k == 2 {
+    let n0 = uniq[0]
+    let n1 = uniq[1]
+    let denom = 1.0 + n0.dot(n1)
+    if math_abs(denom) > 1e-6 {
+      return n0.add(n1).scale(dist / denom)
+    }
+    return n0.add(n1).norm().scale(dist)
+  }
+  // 3 or more unique normals: solve least squares (N^T N) delta = N^T * [dist, ..., dist]
+  let mut m00 = 0.0
+  let mut m01 = 0.0
+  let mut m02 = 0.0
+  let mut m11 = 0.0
+  let mut m12 = 0.0
+  let mut m22 = 0.0
+  let mut r0 = 0.0
+  let mut r1 = 0.0
+  let mut r2 = 0.0
+  for i in 0..<k {
+    let n = uniq[i]
+    m00 = m00 + n.x * n.x
+    m01 = m01 + n.x * n.y
+    m02 = m02 + n.x * n.z
+    m11 = m11 + n.y * n.y
+    m12 = m12 + n.y * n.z
+    m22 = m22 + n.z * n.z
+    r0 = r0 + n.x * dist
+    r1 = r1 + n.y * dist
+    r2 = r2 + n.z * dist
+  }
+  match solve_3x3(m00, m01, m02, r0, m01, m11, m12, r1, m02, m12, m22, r2) {
+    Some(v) => {
+      // Clamp miter spike to 3x thickness for extreme acute corners
+      let max_len = math_abs(dist) * 3.0
+      if v.len() > max_len { v.norm().scale(max_len) } else { v }
+    }
+    None => {
+      let mut avg = vec3_zero()
+      for i in 0..<k { avg = avg.add(uniq[i]) }
+      avg.norm().scale(dist)
+    }
+  }
+}
+
+fn tri_matches_face_selector(mesh : Mesh, t : Int, sel : FaceSelector, b : Aabb) -> Bool {
+  let n = mesh.tri_normal(t)
+  let c = mesh.tri_centroid(t)
+  let tol = 1e-3
+  match sel {
+    NoFace => false
+    TopFace => n.z > 0.95 && c.z >= b.max_z - tol
+    BottomFace => n.z < -0.95 && c.z <= b.min_z + tol
+    FrontFace => n.y < -0.95 && c.y <= b.min_y + tol
+    BackFace => n.y > 0.95 && c.y >= b.max_y - tol
+    LeftFace => n.x < -0.95 && c.x <= b.min_x + tol
+    RightFace => n.x > 0.95 && c.x >= b.max_x - tol
+  }
+}
+
+/// Hollow a solid with uniform inward wall thickness `t`, optionally opening a face (e.g. TopFace).
+pub fn op_shell(mesh : Mesh, thickness : Double, open_sel : FaceSelector) -> Result[Mesh, String] {
+  let t = math_abs(thickness)
+  if t <= 1e-7 {
+    return Ok(mesh.copy())
+  }
+  let nv = mesh.vert_count()
+  let nt = mesh.tri_count()
+  if nt == 0 {
+    return Err("shell: empty mesh")
+  }
+  let b = mesh.bounds()
+  let v_norms : Array[Array[Vec3]] = Array::with_capacity(nv)
+  for _ in 0..<nv {
+    v_norms.push(Array::with_capacity(6))
+  }
+  let kept : Array[Bool] = Array::make(nt, true)
+  let mut kept_count = 0
+  for ti in 0..<nt {
+    if tri_matches_face_selector(mesh, ti, open_sel, b) {
+      kept[ti] = false
+    } else {
+      kept_count = kept_count + 1
+      let n = mesh.tri_normal(ti)
+      v_norms[mesh.ti[ti]].push(n)
+      v_norms[mesh.tj[ti]].push(n)
+      v_norms[mesh.tk[ti]].push(n)
+    }
+  }
+  if kept_count == 0 {
+    return Err("shell: all faces removed by open selector")
+  }
+  let out = mesh_new()
+  out.materials.clear()
+  for i in 0..<mesh.materials.length() {
+    out.materials.push(mesh.materials[i])
+  }
+  if out.materials.length() == 0 {
+    out.materials.push(material_default())
+  }
+  // Outer vertices: 0..nv-1; Inner offset vertices: nv..2*nv-1
+  for i in 0..<nv {
+    let _ = out.add_vec3(mesh.vert(i))
+  }
+  for i in 0..<nv {
+    let p = mesh.vert(i)
+    let delta = compute_vertex_offset(v_norms[i], -t)
+    let _ = out.add_vec3(p.add(delta))
+  }
+  // Emit outer & flipped inner triangles, and track directed boundary edges of kept region
+  let dir_edges : Map[(Int, Int), Int] = Map::with_capacity(kept_count * 3)
+  let kept_edges : Array[(Int, Int, Int)] = Array::with_capacity(kept_count * 3)
+  for ti in 0..<nt {
+    if !kept[ti] {
+      continue
+    }
+    let a = mesh.ti[ti]
+    let b_ = mesh.tj[ti]
+    let c = mesh.tk[ti]
+    let mid = mesh.mat_ids[ti]
+    let grp = mesh.face_groups[ti]
+    out.add_tri(a, b_, c, mid, grp)
+    out.add_tri(a + nv, c + nv, b_ + nv, mid, grp + 1000)
+    let es : Array[(Int, Int)] = [(a, b_), (b_, c), (c, a)]
+    for k in 0..<3 {
+      let (u, v) = es[k]
+      dir_edges.set((u, v), dir_edges.get((u, v)).unwrap_or(0) + 1)
+      kept_edges.push((u, v, mid))
+    }
+  }
+  // Stitch exposed boundary edges between outer and inner shells
+  for k in 0..<kept_edges.length() {
+    let (u, v, mid) = kept_edges[k]
+    if dir_edges.get((v, u)).unwrap_or(0) == 0 {
+      // Exposed boundary edge (u -> v): emit rim quad (v, u, u+nv, v+nv)
+      out.add_quad(v, u, u + nv, v + nv, mid, 2000)
+    }
+  }
+  let clean = out.weld(1e-8)
+  let stats = clean.audit_topology()
+  if !stats.is_watertight {
+    return Err("shell: produced non-watertight mesh (boundary=" +
+      stats.boundary_edges.to_string() + ", non_manifold=" +
+      stats.non_manifold_edges.to_string() + ")")
+  }
+  Ok(clean)
+}
+
+/// Logical planar face reconstructed from coplanar adjacent triangles.
+struct PlanarFace {
+  normal : Vec3
+  mat_id : Int
+  // Ordered CCW boundary loops of vertex IDs (outer loop first, plus any hole loops)
+  loops : Array[Array[Int]]
+}
+
+fn extract_planar_faces(mesh : Mesh) -> (Array[PlanarFace], Array[Int]) {
+  let nt = mesh.tri_count()
+  let normals : Array[Vec3] = Array::with_capacity(nt)
+  for t in 0..<nt {
+    normals.push(mesh.tri_normal(t))
+  }
+  // Map directed half-edge (u, v) -> tri index
+  let he_tri : Map[(Int, Int), Int] = Map::with_capacity(nt * 3)
+  for t in 0..<nt {
+    let a = mesh.ti[t]
+    let b = mesh.tj[t]
+    let c = mesh.tk[t]
+    he_tri.set((a, b), t)
+    he_tri.set((b, c), t)
+    he_tri.set((c, a), t)
+  }
+  // Flood-fill coplanar triangles with same material into logical faces
+  let tri_face : Array[Int] = Array::make(nt, -1)
+  let face_tris : Array[Array[Int]] = Array::with_capacity(16)
+  let face_norms : Array[Vec3] = Array::with_capacity(16)
+  let face_mats : Array[Int] = Array::with_capacity(16)
+  for start in 0..<nt {
+    if tri_face[start] >= 0 { continue }
+    let fid = face_tris.length()
+    let f_list : Array[Int] = []
+    let queue : Array[Int] = [start]
+    tri_face[start] = fid
+    let ref_n = normals[start]
+    let ref_m = mesh.mat_ids[start]
+    let mut n_sum = vec3_zero()
+    let mut qh = 0
+    while qh < queue.length() {
+      let t = queue[qh]
+      qh = qh + 1
+      f_list.push(t)
+      n_sum = n_sum.add(mesh.tri_cross(t))
+      let a = mesh.ti[t]
+      let b = mesh.tj[t]
+      let c = mesh.tk[t]
+      let twins : Array[(Int, Int)] = [(b, a), (c, b), (a, c)]
+      for k in 0..<3 {
+        match he_tri.get(twins[k]) {
+          Some(nb) => {
+            if tri_face[nb] < 0 &&
+              mesh.mat_ids[nb] == ref_m &&
+              normals[nb].dot(ref_n) > 0.9995 {
+              tri_face[nb] = fid
+              queue.push(nb)
+            }
+          }
+          None => ()
+        }
+      }
+    }
+    face_tris.push(f_list)
+    face_norms.push(n_sum.norm())
+    face_mats.push(ref_m)
+  }
+  // For each face, extract directed boundary half-edges and chain into closed CCW loops
+  let faces : Array[PlanarFace] = Array::with_capacity(face_tris.length())
+  for fid in 0..<face_tris.length() {
+    let f_list = face_tris[fid]
+    let fn_ = face_norms[fid]
+    // Collect directed edges whose twin is NOT in fid
+    let next_map : Map[Int, Array[Int]] = Map::with_capacity(f_list.length() * 2)
+    let bnd_edges : Array[(Int, Int)] = Array::with_capacity(f_list.length() * 2)
+    for k in 0..<f_list.length() {
+      let t = f_list[k]
+      let a = mesh.ti[t]
+      let b = mesh.tj[t]
+      let c = mesh.tk[t]
+      let es : Array[(Int, Int)] = [(a, b), (b, c), (c, a)]
+      for e in 0..<3 {
+        let (u, v) = es[e]
+        let is_internal = match he_tri.get((v, u)) {
+          Some(nb) => tri_face[nb] == fid
+          None => false
+        }
+        if !is_internal {
+          bnd_edges.push((u, v))
+          match next_map.get(u) {
+            Some(arr) => arr.push(v)
+            None => {
+              let arr : Array[Int] = [v]
+              next_map.set(u, arr)
+            }
+          }
+        }
+      }
+    }
+    // Chain boundary edges into closed loops
+    let used_edge : Map[(Int, Int), Bool] = Map::with_capacity(bnd_edges.length())
+    let loops : Array[Array[Int]] = []
+    for k in 0..<bnd_edges.length() {
+      let (su, sv) = bnd_edges[k]
+      if used_edge.get((su, sv)).unwrap_or(false) { continue }
+      let lp : Array[Int] = [su]
+      used_edge.set((su, sv), true)
+      let mut cur = sv
+      let mut guard_i = bnd_edges.length() + 4
+      while cur != su && guard_i > 0 {
+        guard_i = guard_i - 1
+        lp.push(cur)
+        match next_map.get(cur) {
+          Some(cands) => {
+            let mut picked = -1
+            for ci in 0..<cands.length() {
+              let nxt = cands[ci]
+              if !used_edge.get((cur, nxt)).unwrap_or(false) {
+                picked = nxt
+                break
+              }
+            }
+            if picked < 0 { break }
+            used_edge.set((cur, picked), true)
+            cur = picked
+          }
+          None => break
+        }
+      }
+      if cur == su && lp.length() >= 3 {
+        loops.push(lp)
+      }
+    }
+    faces.push(PlanarFace::{ normal: fn_, mat_id: face_mats[fid], loops })
+  }
+  (faces, tri_face)
+}
+
+/// 2D line intersection on a plane: line (p1 + t*d1) and line (p2 + s*d2).
+fn intersect_lines_3d_on_plane(
+  p1 : Vec3,
+  d1 : Vec3,
+  p2 : Vec3,
+  d2 : Vec3,
+  normal : Vec3,
+) -> Vec3 {
+  let cr = d1.cross(d2)
+  let denom = cr.dot(normal)
+  if math_abs(denom) < 1e-10 {
+    return p1.add(p2).scale(0.5)
+  }
+  let diff = p2.sub(p1)
+  let t = diff.cross(d2).dot(normal) / denom
+  p1.add(d1.scale(t))
+}
+
+/// Polyhedral manifold bevel supporting semantic selectors and flat chamfer / multi-segment fillet.
+/// Handles 1-edge (vertical/slot), 2-edge (mitered rim), and 3+-edge (corner patch) vertices cleanly!
+pub fn op_bevel(
+  mesh : Mesh,
+  sel : EdgeSelector,
+  width : Double,
+  segments : Int,
+) -> Result[Mesh, String] {
+  let w = math_abs(width)
+  if w <= 1e-7 {
+    return Ok(mesh.copy())
+  }
+  let segs = max_i(segments, 1)
+  let (faces, _) = extract_planar_faces(mesh)
+  let nf = faces.length()
+  if nf < 4 {
+    return Ok(mesh.copy())
+  }
+  // Ensure simple 1-loop faces for clean polyhedral bevel; if any face has holes, keep hole loops intact
+  let b = mesh.bounds()
+  // Map directed boundary half-edge (u, v) -> face id
+  let dir_to_face : Map[(Int, Int), Int] = Map::with_capacity(nf * 8)
+  for fid in 0..<nf {
+    let f = faces[fid]
+    for li in 0..<f.loops.length() {
+      let lp = f.loops[li]
+      let m = lp.length()
+      for i in 0..<m {
+        dir_to_face.set((lp[i], lp[(i + 1) % m]), fid)
+      }
+    }
+  }
+  // Select undirected feature edges matching `sel`
+  let selected_edges : Map[(Int, Int), Bool] = Map::with_capacity(nf * 4)
+  let edge_faces : Map[(Int, Int), (Int, Int)] = Map::with_capacity(nf * 4)
+  let mut sel_count = 0
+  for fid in 0..<nf {
+    let f = faces[fid]
+    for li in 0..<f.loops.length() {
+      let lp = f.loops[li]
+      let m = lp.length()
+      for i in 0..<m {
+        let u = lp[i]
+        let v = lp[(i + 1) % m]
+        let uk = if u < v { (u, v) } else { (v, u) }
+        if edge_faces.get(uk).is_some() { continue }
+        match dir_to_face.get((v, u)) {
+          Some(gid) => {
+            edge_faces.set(uk, (fid, gid))
+            let nf_ = faces[fid].normal
+            let ng_ = faces[gid].normal
+            if nf_.dot(ng_) > 0.965 {
+              continue // Smooth / coplanar edge, not a sharp feature edge
+            }
+            let pu = mesh.vert(u)
+            let pv = mesh.vert(v)
+            let dir = pv.sub(pu)
+            let len = dir.len()
+            if len <= 1e-9 { continue }
+            let udir = dir.scale(1.0 / len)
+            let mid_z = (pu.z + pv.z) * 0.5
+            let is_convex = nf_.cross(ng_).dot(udir) > 0.0
+            let matches = match sel {
+              All => true
+              Vertical => math_abs(udir.z) > 0.9
+              Horizontal => math_abs(udir.z) < 0.1
+              TopRim => (nf_.z > 0.9 || ng_.z > 0.9) && mid_z >= b.max_z - 1e-3
+              BottomRim => (nf_.z < -0.9 || ng_.z < -0.9) && mid_z <= b.min_z + 1e-3
+              OuterRim => is_convex
+              InnerRim => !is_convex
+            }
+            if matches {
+              selected_edges.set(uk, true)
+              sel_count = sel_count + 1
+            }
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  if sel_count == 0 {
+    return Ok(mesh.copy())
+  }
+  // Clamp bevel inset per vertex so it never exceeds 40% of shortest incident edge
+  let nv = mesh.vert_count()
+  let v_min_edge : Array[Double] = Array::make(nv, 1e30)
+  let edge_keys = edge_faces.keys()
+  for k in 0..<edge_keys.length() {
+    let (u, v) = edge_keys[k]
+    let l = mesh.vert(u).dist(mesh.vert(v))
+    if l < v_min_edge[u] { v_min_edge[u] = l }
+    if l < v_min_edge[v] { v_min_edge[v] = l }
+  }
+  // Count beveled edges incident to each vertex & collect cyclic face fan around each vertex
+  let v_inc_bevel : Array[Int] = Array::make(nv, 0)
+  for k in 0..<edge_keys.length() {
+    let (u, v) = edge_keys[k]
+    if selected_edges.get((u, v)).unwrap_or(false) {
+      v_inc_bevel[u] = v_inc_bevel[u] + 1
+      v_inc_bevel[v] = v_inc_bevel[v] + 1
+    }
+  }
+  // Build output mesh
+  let out = mesh_new()
+  out.materials.clear()
+  for i in 0..<mesh.materials.length() {
+    out.materials.push(mesh.materials[i])
+  }
+  if out.materials.length() == 0 {
+    out.materials.push(material_default())
+  }
+  // Map (face_id, orig_vert_id) -> corner vertex (or pair of vertices for Case 2 cap-split!)
+  // Specifically, for each face loop edge (u -> v) on face fid, we determine:
+  //   start_v(fid, u, v): vertex ID at u end of edge (u -> v) on face fid
+  //   end_v(fid, u, v):   vertex ID at v end of edge (u -> v) on face fid
+  // First: for every (fid, v) compute its inset point on face fid!
+  let face_vert_pos : Map[(Int, Int), Vec3] = Map::with_capacity(nf * 8)
+  let face_vert_id : Map[(Int, Int), Int] = Map::with_capacity(nf * 8)
+  let shared_unmoved : Array[Int] = Array::make(nv, -1)
+  // For Case 3 (exactly 2 beveled edges at v, 1 unbeveled edge (v, other)):
+  // v slides along the single unbeveled edge (v -> other) by effective bevel distance d!
+  let case3_slide_id : Array[Int] = Array::make(nv, -1)
+  let case3_slide_pos : Array[Vec3] = Array::make(nv, vec3_zero())
+  // Precompute adjacent vertices per vertex on face loops
+  let v_nbrs : Array[Array[Int]] = Array::with_capacity(nv)
+  for _ in 0..<nv { v_nbrs.push([]) }
+  for k in 0..<edge_keys.length() {
+    let (u, v) = edge_keys[k]
+    v_nbrs[u].push(v)
+    v_nbrs[v].push(u)
+  }
+  // Effective bevel width clamped safely to avoid edge inversion
+  let mut max_safe_w = w
+  for k in 0..<edge_keys.length() {
+    let (u, v) = edge_keys[k]
+    if selected_edges.get((u, v)).unwrap_or(false) {
+      let lim = min_d(v_min_edge[u], v_min_edge[v]) * 0.42
+      if lim < max_safe_w { max_safe_w = lim }
+    }
+  }
+  let eff_w = max_d(max_safe_w, 1e-6)
+  // Identify Case 3 vertices (v_inc_bevel[v] == 2 and degree == 3, 1 unbeveled edge)
+  for v in 0..<nv {
+    if v_inc_bevel[v] == 0 {
+      shared_unmoved[v] = out.add_vec3(mesh.vert(v))
+    } else if v_inc_bevel[v] == 2 && v_nbrs[v].length() == 3 {
+      let mut unbev_nbr = -1
+      for j in 0..<3 {
+        let nb = v_nbrs[v][j]
+        let ek = if v < nb { (v, nb) } else { (nb, v) }
+        if !selected_edges.get(ek).unwrap_or(false) {
+          unbev_nbr = nb
+          break
+        }
+      }
+      if unbev_nbr >= 0 {
+        let pv = mesh.vert(v)
+        let dir = mesh.vert(unbev_nbr).sub(pv).norm()
+        let slid = pv.add(dir.scale(eff_w))
+        case3_slide_pos[v] = slid
+        case3_slide_id[v] = out.add_vec3(slid)
+      }
+    }
+  }
+  // Helper: compute inset vertex position for (fid, prev_v, v, next_v)
+  for fid in 0..<nf {
+    let f = faces[fid]
+    let fn_ = f.normal
+    for li in 0..<f.loops.length() {
+      let lp = f.loops[li]
+      let m = lp.length()
+      for i in 0..<m {
+        let prev = lp[(i + m - 1) % m]
+        let v = lp[i]
+        let next = lp[(i + 1) % m]
+        if v_inc_bevel[v] == 0 {
+          face_vert_pos.set((fid, v), mesh.vert(v))
+          face_vert_id.set((fid, v), shared_unmoved[v])
+          continue
+        }
+        let ek_in = if prev < v { (prev, v) } else { (v, prev) }
+        let ek_out = if v < next { (v, next) } else { (next, v) }
+        let bev_in = selected_edges.get(ek_in).unwrap_or(false)
+        let bev_out = selected_edges.get(ek_out).unwrap_or(false)
+        if !bev_in && !bev_out {
+          // Neither edge on THIS face is beveled, yet v has a beveled edge on adjacent faces (Case 2 cap face!)
+          // We handle Case 2 cap-face splitting directly below when building face loops!
+          face_vert_pos.set((fid, v), mesh.vert(v))
+          continue
+        }
+        // Check if Case 3 mitered vertex on a side face (1 beveled edge + 1 unbeveled edge = the slide edge!)
+        if case3_slide_id[v] >= 0 && (bev_in != bev_out) {
+          face_vert_pos.set((fid, v), case3_slide_pos[v])
+          face_vert_id.set((fid, v), case3_slide_id[v])
+          continue
+        }
+        let pv = mesh.vert(v)
+        let p_prev = mesh.vert(prev)
+        let p_next = mesh.vert(next)
+        let d_in = pv.sub(p_prev).norm()
+        let d_out = p_next.sub(pv).norm()
+        let inw_in = fn_.cross(d_in).norm()
+        let inw_out = fn_.cross(d_out).norm()
+        let off_in = if bev_in { eff_w } else { 0.0 }
+        let off_out = if bev_out { eff_w } else { 0.0 }
+        let q1 = pv.add(inw_in.scale(off_in))
+        let q2 = pv.add(inw_out.scale(off_out))
+        let inset_p = intersect_lines_3d_on_plane(q1, d_in, q2, d_out, fn_)
+        face_vert_pos.set((fid, v), inset_p)
+        face_vert_id.set((fid, v), out.add_vec3(inset_p))
+      }
+    }
+  }
+  // Helper: fetch exact (fid, v) vertex ID (handling Case 2 cap splits cleanly)
+  // For Case 2 (v_inc_bevel[v] == 1), on a face fid where neither edge at v is beveled:
+  // the two adjacent faces sharing the single beveled edge (v, bv) ALREADY computed their inset vertices!
+  // Let's map each Case 2 vertex v and its cap face fid to the ordered pair of adjacent inset vertices!
+  let case2_arc : Map[(Int, Int), Array[Int]] = Map::with_capacity(nv * 2)
+  for fid in 0..<nf {
+    let f = faces[fid]
+    let fn_ = f.normal
+    for li in 0..<f.loops.length() {
+      let lp = f.loops[li]
+      let m = lp.length()
+      for i in 0..<m {
+        let prev = lp[(i + m - 1) % m]
+        let v = lp[i]
+        let next = lp[(i + 1) % m]
+        if face_vert_id.get((fid, v)).is_some() { continue }
+        // Case 2 cap vertex! prev->v belongs to face f_in on its right (v->prev),
+        // and v->next belongs to face f_out on its right (next->v).
+        let f_in = dir_to_face.get((v, prev)).unwrap_or(-1)
+        let f_out = dir_to_face.get((next, v)).unwrap_or(-1)
+        let id_in = if f_in >= 0 { face_vert_id.get((f_in, v)).unwrap_or(-1) } else { -1 }
+        let id_out = if f_out >= 0 { face_vert_id.get((f_out, v)).unwrap_or(-1) } else { -1 }
+        if id_in >= 0 && id_out >= 0 {
+          if segs == 1 {
+            let pair : Array[Int] = [id_in, id_out]
+            case2_arc.set((fid, v), pair)
+          } else {
+            // Circular fillet arc of (segs + 1) points strictly on cap plane!
+            let p0 = out.vert(id_in)
+            let p1 = out.vert(id_out)
+            let pv = mesh.vert(v)
+            let t0 = pv.sub(p0)
+            let t1 = p1.sub(pv)
+            // Compute quadratic Bezier / circular arc points from p0 to p1 pulled toward pv
+            let arc : Array[Int] = [id_in]
+            for s in 1..<segs {
+              let t = s.to_double() / segs.to_double()
+              let u = 1.0 - t
+              // Rational Bezier with w = cos(pi/4) ~ 0.7071 for exact quarter-circle fillet!
+              let w_mid = 0.7071067811865475
+              let w0 = u * u
+              let w1 = 2.0 * u * t * w_mid
+              let w2 = t * t
+              let inv_w = 1.0 / (w0 + w1 + w2)
+              let pt = p0.scale(w0).add(pv.scale(w1)).add(p1.scale(w2)).scale(inv_w)
+              // Project onto face plane to guarantee exact coplanarity
+              let d_err = pt.sub(pv).dot(fn_)
+              arc.push(out.add_vec3(pt.sub(fn_.scale(d_err))))
+            }
+            arc.push(id_out)
+            case2_arc.set((fid, v), arc)
+          }
+        } else {
+          // Fallback: keep original vertex
+          let vid = out.add_vec3(mesh.vert(v))
+          face_vert_id.set((fid, v), vid)
+        }
+      }
+    }
+  }
+  // 1. Emit triangulated inset faces
+  for fid in 0..<nf {
+    let f = faces[fid]
+    let fn_ = f.normal
+    if f.loops.length() == 0 { continue }
+    let axis = dom_axis(fn_)
+    // Build expanded outer loop (and any hole loops)
+    let exp_loops : Array[Array[Int]] = []
+    for li in 0..<f.loops.length() {
+      let lp = f.loops[li]
+      let exp : Array[Int] = Array::with_capacity(lp.length() * 2)
+      for i in 0..<lp.length() {
+        let v = lp[i]
+        match case2_arc.get((fid, v)) {
+          Some(arc) => {
+            for ai in 0..<arc.length() { exp.push(arc[ai]) }
+          }
+          None => {
+            match face_vert_id.get((fid, v)) {
+              Some(vid) => exp.push(vid)
+              None => ()
+            }
+          }
+        }
+      }
+      if exp.length() >= 3 {
+        exp_loops.push(exp)
+      }
+    }
+    if exp_loops.length() == 1 {
+      let lp = exp_loops[0]
+      let pts2 : Array[Vec2] = Array::with_capacity(lp.length())
+      for i in 0..<lp.length() {
+        pts2.push(proj2d(out.vert(lp[i]), axis, false))
+      }
+      let flip = polygon_signed_area_2d(pts2) < 0.0
+      if flip {
+        for i in 0..<lp.length() {
+          pts2[i] = proj2d(out.vert(lp[i]), axis, true)
+        }
+      }
+      let tris = triangulate_polygon_2d(pts2)
+      for k in 0..<tris.length() {
+        let (a, b_, c) = tris[k]
+        out.add_tri(lp[a], lp[b_], lp[c], f.mat_id, fid)
+      }
+    } else if exp_loops.length() > 1 {
+      // Face with holes: connect hole loops via bridge to outer loop and triangulate
+      // Find largest-area loop as outer
+      let mut outer_i = 0
+      let mut best_a = -1.0
+      let loop_pts : Array[Array[Vec2]] = []
+      let mut flip = false
+      for li in 0..<exp_loops.length() {
+        let lp = exp_loops[li]
+        let p2 : Array[Vec2] = Array::with_capacity(lp.length())
+        for i in 0..<lp.length() { p2.push(proj2d(out.vert(lp[i]), axis, false)) }
+        let a = math_abs(polygon_signed_area_2d(p2))
+        if a > best_a {
+          best_a = a
+          outer_i = li
+          flip = polygon_signed_area_2d(p2) < 0.0
+        }
+        loop_pts.push(p2)
+      }
+      if flip {
+        for li in 0..<exp_loops.length() {
+          let lp = exp_loops[li]
+          for i in 0..<lp.length() {
+            loop_pts[li][i] = proj2d(out.vert(lp[i]), axis, true)
+          }
+        }
+      }
+      let merged_v = exp_loops[outer_i].copy()
+      let merged_p = loop_pts[outer_i].copy()
+      for li in 0..<exp_loops.length() {
+        if li == outer_i { continue }
+        let hv = exp_loops[li]
+        let hp = loop_pts[li]
+        // Find closest vertex pair between hole and merged outer
+        let mut bi = 0
+        let mut bj = 0
+        let mut bd2 = 1e30
+        for i in 0..<merged_p.length() {
+          for j in 0..<hp.length() {
+            let d2 = merged_p[i].sub(hp[j]).len_sq()
+            if d2 < bd2 {
+              bd2 = d2
+              bi = i
+              bj = j
+            }
+          }
+        }
+        let next_v : Array[Int] = Array::with_capacity(merged_v.length() + hv.length() + 2)
+        let next_p : Array[Vec2] = Array::with_capacity(merged_p.length() + hp.length() + 2)
+        for i in 0..=bi {
+          next_v.push(merged_v[i])
+          next_p.push(merged_p[i])
+        }
+        for k in 0..<hv.length() {
+          let j = (bj + k) % hv.length()
+          next_v.push(hv[j])
+          next_p.push(hp[j])
+        }
+        next_v.push(hv[bj])
+        next_p.push(hp[bj])
+        for i in bi..<merged_v.length() {
+          next_v.push(merged_v[i])
+          next_p.push(merged_p[i])
+        }
+        merged_v.clear()
+        merged_p.clear()
+        for i in 0..<next_v.length() {
+          merged_v.push(next_v[i])
+          merged_p.push(next_p[i])
+        }
+      }
+      let tris = triangulate_face_2d(merged_v, merged_p)
+      for k in 0..<tris.length() {
+        let (a, b_, c) = tris[k]
+        out.add_tri(a, b_, c, f.mat_id, fid)
+      }
+    }
+  }
+  // 2. Emit bevel strips along every selected feature edge (u -> v on fid, v -> u on gid)
+  let mut strip_group = nf + 10
+  for k in 0..<edge_keys.length() {
+    let (u, v) = edge_keys[k]
+    if !selected_edges.get((u, v)).unwrap_or(false) { continue }
+    let (fid, gid) = match edge_faces.get((u, v)) {
+      Some(p) => p
+      None => continue
+    }
+    // Verify orientation: find which direction (u->v or v->u) belongs to fid
+    let (eu, ev) = if dir_to_face.get((u, v)).unwrap_or(-1) == fid {
+      (u, v)
+    } else {
+      (v, u)
+    }
+    let uf = face_vert_id.get((fid, eu)).unwrap_or(-1)
+    let vf = face_vert_id.get((fid, ev)).unwrap_or(-1)
+    let ug = face_vert_id.get((gid, eu)).unwrap_or(-1)
+    let vg = face_vert_id.get((gid, ev)).unwrap_or(-1)
+    if uf < 0 || vf < 0 || ug < 0 || vg < 0 { continue }
+    let mat_id = faces[fid].mat_id
+    // Check if both ends have Case 2 multi-segment arcs on cap faces!
+    let mut arc_u : Option[Array[Int]] = None
+    let mut arc_v : Option[Array[Int]] = None
+    if segs > 1 {
+      // Search for cap faces holding arcs for eu and ev that connect uf..ug and vf..vg
+      for cf in 0..<nf {
+        if cf == fid || cf == gid { continue }
+        match case2_arc.get((cf, eu)) {
+          Some(a) if a.length() == segs + 1 => {
+            if a[0] == uf && a[segs] == ug {
+              arc_u = Some(a)
+            } else if a[0] == ug && a[segs] == uf {
+              let rev = a.copy()
+              rev.reverse()
+              arc_u = Some(rev)
+            }
+          }
+          _ => ()
+        }
+        match case2_arc.get((cf, ev)) {
+          Some(a) if a.length() == segs + 1 => {
+            if a[0] == vf && a[segs] == vg {
+              arc_v = Some(a)
+            } else if a[0] == vg && a[segs] == vf {
+              let rev = a.copy()
+              rev.reverse()
+              arc_v = Some(rev)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    match (arc_u, arc_v) {
+      (Some(au), Some(av)) => {
+        for s in 0..<segs {
+          // On fid edge runs eu->ev, so strip twin on fid side runs ev->eu -> quad (av[s], au[s], au[s+1], av[s+1])
+          out.add_quad(av[s], au[s], au[s + 1], av[s + 1], mat_id, strip_group)
+        }
+      }
+      _ => {
+        // Single chamfer quad: twin of (uf -> vf) is (vf -> uf), twin of (vg -> ug) is (ug -> vg)
+        if uf == ug && vf != vg {
+          out.add_tri(vf, uf, vg, mat_id, strip_group)
+        } else if vf == vg && uf != ug {
+          out.add_tri(vf, uf, ug, mat_id, strip_group)
+        } else if uf != ug && vf != vg {
+          out.add_quad(vf, uf, ug, vg, mat_id, strip_group)
+        }
+      }
+    }
+    strip_group = strip_group + 1
+  }
+  // 3. Emit corner polygons for Case 4 vertices (v_inc_bevel[v] >= 3)
+  // For each such vertex v, walk the cyclic face fan around v using half-edge twins!
+  for v in 0..<nv {
+    if v_inc_bevel[v] < 3 { continue }
+    // Collect all incident face IDs and build directed adjacency around v:
+    // On face F, v has incoming edge (prev -> v) and outgoing edge (v -> next).
+    // Across edge (v -> next), the twin (next -> v) belongs to the NEXT face G in CW order around v!
+    // Wait: let's check orientation! Viewed from outside looking at v:
+    //   face F is to the left of (v -> next), so stepping from F across (v -> next) into G moves CLOCKWISE around v!
+    //   Stepping from F across (prev -> v) into H moves COUNTER-CLOCKWISE around v!
+    // Therefore the CCW corner polygon order around v follows (prev -> v) -> twin (v -> prev) -> H!
+    let next_ccw_face : Map[Int, Int] = Map::with_capacity(8)
+    let mut start_f = -1
+    let mut mat_id = 0
+    for fid in 0..<nf {
+      let f = faces[fid]
+      for li in 0..<f.loops.length() {
+        let lp = f.loops[li]
+        let m = lp.length()
+        for i in 0..<m {
+          if lp[i] == v {
+            let prev = lp[(i + m - 1) % m]
+            match dir_to_face.get((v, prev)) {
+              Some(h) => {
+                next_ccw_face.set(fid, h)
+                if start_f < 0 {
+                  start_f = fid
+                  mat_id = f.mat_id
+                }
+              }
+              None => ()
+            }
+          }
+        }
+      }
+    }
+    if start_f < 0 { continue }
+    let ring_ids : Array[Int] = []
+    let mut cur_f = start_f
+    let mut guard_c = 32
+    while guard_c > 0 {
+      guard_c = guard_c - 1
+      match face_vert_id.get((cur_f, v)) {
+        Some(vid) => {
+          if ring_ids.length() == 0 || ring_ids[ring_ids.length() - 1] != vid {
+            ring_ids.push(vid)
+          }
+        }
+        None => ()
+      }
+      match next_ccw_face.get(cur_f) {
+        Some(nf_id) => {
+          cur_f = nf_id
+          if cur_f == start_f { break }
+        }
+        None => break
+      }
+    }
+    if ring_ids.length() >= 3 && ring_ids[0] == ring_ids[ring_ids.length() - 1] {
+      let _ = ring_ids.pop()
+    }
+    if ring_ids.length() >= 3 {
+      // Corner patch winding: check outward direction against average face normal at v
+      let mut avg_n = vec3_zero()
+      let mut f_walk = start_f
+      for _ in 0..<ring_ids.length() {
+        avg_n = avg_n.add(faces[f_walk].normal)
+        f_walk = next_ccw_face.get(f_walk).unwrap_or(start_f)
+      }
+      let p0 = out.vert(ring_ids[0])
+      let p1 = out.vert(ring_ids[1])
+      let p2 = out.vert(ring_ids[2])
+      let wn = p1.sub(p0).cross(p2.sub(p0))
+      if wn.dot(avg_n) < 0.0 {
+        ring_ids.reverse()
+      }
+      for i in 1..<(ring_ids.length() - 1) {
+        out.add_tri(ring_ids[0], ring_ids[i], ring_ids[i + 1], mat_id, strip_group)
+      }
+      strip_group = strip_group + 1
+    }
+  }
+  let clean = out.weld(1e-8)
+  let stats = clean.audit_topology()
+  if !stats.is_watertight {
+    return Err("bevel: produced non-watertight mesh (boundary=" +
+      stats.boundary_edges.to_string() + ", non_manifold=" +
+      stats.non_manifold_edges.to_string() + ")")
+  }
+  Ok(clean)
+}

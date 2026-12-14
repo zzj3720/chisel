@@ -1,0 +1,354 @@
+///| AST and recursive-descent parser for Chisel-Pipe DSL.
+
+pub struct CallArg {
+  pub name : String // "" for positional argument
+  pub expr : Expr
+}
+
+pub enum Expr {
+  ENum(Double)
+  EStr(String)
+  EIdent(String)
+  ETuple(Array[Expr])
+  EList(Array[Expr])
+  ENeg(Expr)
+  EBin(String, Expr, Expr)
+  ECall(String, Array[CallArg])
+  EPipe(Expr, String, Array[CallArg])
+}
+
+pub enum Stmt {
+  SAssign(String, Expr)
+  SExpr(Expr)
+}
+
+struct Parser {
+  toks : Array[Token]
+  mut pos : Int
+}
+
+fn p_cur(self : Parser) -> Token {
+  if self.pos < self.toks.length() {
+    self.toks[self.pos]
+  } else {
+    Token::{ kind: TokKind::TEof, line: 0 }
+  }
+}
+
+fn p_peek(self : Parser, off : Int) -> Token {
+  let idx = self.pos + off
+  if idx < self.toks.length() {
+    self.toks[idx]
+  } else {
+    Token::{ kind: TokKind::TEof, line: 0 }
+  }
+}
+
+fn p_adv(self : Parser) -> Token {
+  let t = p_cur(self)
+  if self.pos < self.toks.length() {
+    self.pos = self.pos + 1
+  }
+  t
+}
+
+fn p_skip_nl(self : Parser) -> Unit {
+  while true {
+    match p_cur(self).kind {
+      TNewline => { let _ = p_adv(self) }
+      _ => break
+    }
+  }
+}
+
+fn p_skip_seps(self : Parser) -> Unit {
+  while true {
+    match p_cur(self).kind {
+      TNewline | TSemi => { let _ = p_adv(self) }
+      _ => break
+    }
+  }
+}
+
+fn p_peek_next_non_nl(self : Parser) -> Token {
+  let mut i = self.pos
+  while i < self.toks.length() {
+    match self.toks[i].kind {
+      TNewline => i = i + 1
+      _ => return self.toks[i]
+    }
+  }
+  Token::{ kind: TokKind::TEof, line: 0 }
+}
+
+fn parse_call_args(self : Parser) -> Result[Array[CallArg], String] {
+  let args : Array[CallArg] = []
+  p_skip_nl(self)
+  match p_cur(self).kind {
+    TRParen => {
+      let _ = p_adv(self)
+      return Ok(args)
+    }
+    _ => ()
+  }
+  while true {
+    p_skip_nl(self)
+    // Check named arg: ident = expr
+    let arg_name = match (p_cur(self).kind, p_peek(self, 1).kind) {
+      (TIdent(id), TEq) => {
+        let _ = p_adv(self)
+        let _ = p_adv(self)
+        id
+      }
+      _ => ""
+    }
+    let e = parse_expr(self)?
+    args.push(CallArg::{ name: arg_name, expr: e })
+    p_skip_nl(self)
+    match p_cur(self).kind {
+      TComma => {
+        let _ = p_adv(self)
+        p_skip_nl(self)
+        match p_cur(self).kind {
+          TRParen => {
+            let _ = p_adv(self)
+            return Ok(args)
+          }
+          _ => ()
+        }
+      }
+      TRParen => {
+        let _ = p_adv(self)
+        return Ok(args)
+      }
+      _ => return Err("line " + p_cur(self).line.to_string() + ": expected `,` or `)` in argument list")
+    }
+  }
+  Ok(args)
+}
+
+fn parse_primary(self : Parser) -> Result[Expr, String] {
+  let tok = p_cur(self)
+  match tok.kind {
+    TNum(v) => {
+      let _ = p_adv(self)
+      Ok(Expr::ENum(v))
+    }
+    TStr(s) => {
+      let _ = p_adv(self)
+      Ok(Expr::EStr(s))
+    }
+    TIdent(id) => {
+      let _ = p_adv(self)
+      match p_cur(self).kind {
+        TLParen => {
+          let _ = p_adv(self)
+          let args = parse_call_args(self)?
+          Ok(Expr::ECall(id, args))
+        }
+        _ => Ok(Expr::EIdent(id))
+      }
+    }
+    TLParen => {
+      let _ = p_adv(self)
+      p_skip_nl(self)
+      match p_cur(self).kind {
+        TRParen => {
+          let _ = p_adv(self)
+          Ok(Expr::ETuple([]))
+        }
+        _ => {
+          let first = parse_expr(self)?
+          p_skip_nl(self)
+          match p_cur(self).kind {
+            TComma => {
+              let items : Array[Expr] = [first]
+              while true {
+                match p_cur(self).kind {
+                  TComma => {
+                    let _ = p_adv(self)
+                    p_skip_nl(self)
+                    match p_cur(self).kind {
+                      TRParen => break
+                      _ => ()
+                    }
+                    items.push(parse_expr(self)?)
+                    p_skip_nl(self)
+                  }
+                  _ => break
+                }
+              }
+              match p_cur(self).kind {
+                TRParen => {
+                  let _ = p_adv(self)
+                  Ok(Expr::ETuple(items))
+                }
+                _ => Err("line " + p_cur(self).line.to_string() + ": expected `)` closing tuple")
+              }
+            }
+            TRParen => {
+              let _ = p_adv(self)
+              Ok(first)
+            }
+            _ => Err("line " + p_cur(self).line.to_string() + ": expected `)`")
+          }
+        }
+      }
+    }
+    TLBracket => {
+      let _ = p_adv(self)
+      p_skip_nl(self)
+      let items : Array[Expr] = []
+      match p_cur(self).kind {
+        TRBracket => {
+          let _ = p_adv(self)
+          return Ok(Expr::EList(items))
+        }
+        _ => ()
+      }
+      while true {
+        p_skip_nl(self)
+        items.push(parse_expr(self)?)
+        p_skip_nl(self)
+        match p_cur(self).kind {
+          TComma => {
+            let _ = p_adv(self)
+            p_skip_nl(self)
+            match p_cur(self).kind {
+              TRBracket => {
+                let _ = p_adv(self)
+                return Ok(Expr::EList(items))
+              }
+              _ => ()
+            }
+          }
+          TRBracket => {
+            let _ = p_adv(self)
+            return Ok(Expr::EList(items))
+          }
+          _ => return Err("line " + p_cur(self).line.to_string() + ": expected `,` or `]` in list")
+        }
+      }
+      Ok(Expr::EList(items))
+    }
+    _ => Err("line " + tok.line.to_string() + ": unexpected token in expression")
+  }
+}
+
+fn parse_unary(self : Parser) -> Result[Expr, String] {
+  match p_cur(self).kind {
+    TMinus => {
+      let _ = p_adv(self)
+      let e = parse_unary(self)?
+      Ok(Expr::ENeg(e))
+    }
+    TPlus => {
+      let _ = p_adv(self)
+      parse_unary(self)
+    }
+    _ => parse_primary(self)
+  }
+}
+
+fn parse_mul(self : Parser) -> Result[Expr, String] {
+  let mut lhs = parse_unary(self)?
+  while true {
+    match p_cur(self).kind {
+      TStar => {
+        let _ = p_adv(self)
+        let rhs = parse_unary(self)?
+        lhs = Expr::EBin("*", lhs, rhs)
+      }
+      TSlash => {
+        let _ = p_adv(self)
+        let rhs = parse_unary(self)?
+        lhs = Expr::EBin("/", lhs, rhs)
+      }
+      _ => break
+    }
+  }
+  Ok(lhs)
+}
+
+fn parse_add(self : Parser) -> Result[Expr, String] {
+  let mut lhs = parse_mul(self)?
+  while true {
+    match p_cur(self).kind {
+      TPlus => {
+        let _ = p_adv(self)
+        let rhs = parse_mul(self)?
+        lhs = Expr::EBin("+", lhs, rhs)
+      }
+      TMinus => {
+        let _ = p_adv(self)
+        let rhs = parse_mul(self)?
+        lhs = Expr::EBin("-", lhs, rhs)
+      }
+      _ => break
+    }
+  }
+  Ok(lhs)
+}
+
+fn parse_expr(self : Parser) -> Result[Expr, String] {
+  let mut lhs = parse_add(self)?
+  while true {
+    // Allow multiline pipes: `expr \n  | op(...)`
+    match p_peek_next_non_nl(self).kind {
+      TPipe => {
+        p_skip_nl(self)
+        let _ = p_adv(self) // consume |
+        p_skip_nl(self)
+        match p_cur(self).kind {
+          TIdent(op_name) => {
+            let _ = p_adv(self)
+            let args = match p_cur(self).kind {
+              TLParen => {
+                let _ = p_adv(self)
+                parse_call_args(self)?
+              }
+              _ => []
+            }
+            lhs = Expr::EPipe(lhs, op_name, args)
+          }
+          _ => return Err("line " + p_cur(self).line.to_string() + ": expected operation name after `|`")
+        }
+      }
+      _ => break
+    }
+  }
+  Ok(lhs)
+}
+
+pub fn parse(src : String) -> Result[Array[Stmt], String] {
+  let toks = lex(src)?
+  let p = Parser::{ toks, pos: 0 }
+  let stmts : Array[Stmt] = []
+  p_skip_seps(p)
+  while true {
+    match p_cur(p).kind {
+      TEof => break
+      TIdent(name) => {
+        match p_peek(p, 1).kind {
+          TEq => {
+            let _ = p_adv(p)
+            let _ = p_adv(p)
+            p_skip_nl(p)
+            let e = parse_expr(p)?
+            stmts.push(Stmt::SAssign(name, e))
+          }
+          _ => {
+            let e = parse_expr(p)?
+            stmts.push(Stmt::SExpr(e))
+          }
+        }
+      }
+      _ => {
+        let e = parse_expr(p)?
+        stmts.push(Stmt::SExpr(e))
+      }
+    }
+    p_skip_seps(p)
+  }
+  Ok(stmts)
+}

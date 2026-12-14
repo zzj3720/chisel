@@ -1,0 +1,16 @@
+[workspace]
+members = [
+  "packages/geom",
+  "packages/inspect",
+  "packages/export",
+  "packages/preview",
+  "packages/dsl",
+  "cmd/chisel",
+]
+
+[workspace.dependencies]
+geom = { path = "packages/geom" }
+inspect = { path = "packages/inspect" }
+export = { path = "packages/export" }
+preview = { path = "packages/preview" }
+dsl = { path = "packages/dsl" }

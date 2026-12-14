@@ -1,0 +1,54 @@
+///| Tests for inspect: topology audit, pairwise assembly contact graph, 3D clearance, Z-section.
+
+import "geom"
+
+test "contact graph distinguishes intersecting, flush contact, near gap, and disjoint" {
+  let base = geom::prim_box(2.0, 2.0, 1.0)
+  // Flush on top: CONTACT (clearance = 0)
+  let top_flush = geom::op_on(geom::prim_box(1.0, 1.0, 1.0), base, 0.0)
+  let c_flush = analyze_pair_contact("base", base, "top", top_flush, 0.05)
+  debug_assert(c_flush.kind.to_str() == "CONTACT", "flush on() must be CONTACT")
+  debug_assert(math_abs(c_flush.clearance) < 1e-6, "flush clearance=0")
+
+  // Penetrating box: INTERSECTING
+  let pen = geom::op_move(geom::prim_box(1.0, 1.0, 1.0), 0.5, 0.0, 0.2)
+  let c_pen = analyze_pair_contact("base", base, "pen", pen, 0.05)
+  debug_assert(c_pen.kind.to_str() == "INTERSECTING", "overlapping must be INTERSECTING")
+
+  // Near gap: 0.01 separation
+  let near_top = geom::op_on(geom::prim_box(1.0, 1.0, 1.0), base, 0.01)
+  let c_near = analyze_pair_contact("base", base, "near", near_top, 0.05)
+  debug_assert(c_near.kind.to_str() == "NEAR_GAP", "0.01 gap must be NEAR_GAP")
+  debug_assert(math_abs(c_near.clearance - 0.01) < 1e-4, "near clearance ~ 0.01")
+
+  // Disjoint: 1.0 separation
+  let far_top = geom::op_on(geom::prim_box(1.0, 1.0, 1.0), base, 1.0)
+  let c_far = analyze_pair_contact("base", base, "far", far_top, 0.05)
+  debug_assert(c_far.kind.to_str() == "DISJOINT", "1.0 gap must be DISJOINT")
+  debug_assert(math_abs(c_far.clearance - 1.0) < 1e-4, "far clearance ~ 1.0")
+}
+
+test "z-section area matches box with through-hole" {
+  let plate = geom::prim_box(4.0, 2.0, 1.0)
+  let hole = geom::prim_box(1.0, 1.0, 2.0)
+  let cut = match geom::csg_cut(plate, hole, true) {
+    Ok(r) => r.mesh
+    Err(e) => panic(e)
+  }
+  let (segs, area) = section_area_z(cut, 0.0)
+  debug_assert(segs >= 8, "section segments >= 8")
+  debug_assert(math_abs(area - 7.0) < 1e-4, "section area = 4*2 - 1*1 = 7.0")
+}
+
+test "scene audit json ok on clean flush assembly" {
+  let sc = geom::scene_new()
+  let base = geom::prim_box(2.0, 2.0, 0.5)
+  let cap = geom::op_on(geom::prim_box(1.0, 1.0, 0.5), base, 0.0)
+  sc.add_part(geom::part_new("base", base))
+  sc.add_part(geom::part_new("cap", cap))
+  let audit = audit_scene(sc, 0.02)
+  debug_assert(audit.ok, "clean flush assembly must pass audit")
+  let js = scene_audit_to_json(audit)
+  debug_assert(js.contains("\"ok\":true"), "json reports ok:true")
+  debug_assert(js.contains("\"CONTACT\""), "json reports CONTACT")
+}

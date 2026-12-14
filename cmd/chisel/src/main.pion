@@ -1,0 +1,233 @@
+///| Chisel single-binary native CLI & MCP Server (Pure Pion Agent-First 3D Modeling Engine).
+
+import "geom"
+import "inspect"
+import "export"
+import "preview"
+import "dsl"
+
+fn usage_text() -> String {
+  #|chisel 0.1.0 — Pure Pion Agent-First 3D Hard-Surface Modeling Engine
+  #|
+  #|Usage:
+  #|  chisel eval [opts] [script.chisel | -]   Evaluate DSL, export assets, render preview, lint
+  #|  chisel render [opts] <script.chisel>     Render CPU studio preview PNG (zero GPU)
+  #|  chisel lint [--json] [--gap N] <script>  Audit topology + pairwise assembly contact graph
+  #|  chisel spec                              Print compact Chisel-Pipe DSL reference for AI agents
+  #|  chisel mcp                               Start JSON-RPC 2.0 stdio MCP server
+  #|  chisel bench                             Run built-in timing benchmark (CSG + GLB + CPU quad PNG)
+  #|  chisel --version | --help
+  #|
+  #|Options for eval / render:
+  #|  --out <path>          Export .glb, .obj, .stl, .png, or .json (repeatable)
+  #|  --render <path.png>   Write CPU studio preview PNG
+  #|  --colliders <path>    Write JoltPhysics/Caliber AABB + convex hull collider JSON
+  #|  --view <mode>         quad (default) | iso | front | back | right | left | top
+  #|  --size <WxH>          Preview resolution (default 800x600)
+  #|  --strict              Strict manifold mode (default; fail & rollback on bad boolean)
+  #|  --no-strict           Allow approximate perturbation fallback
+  #|  --critique            Run topology + assembly contact lint after eval
+  #|  --z-up                Export raw Z-up coordinates instead of glTF/Caliber Y-up
+  #|  --json                Emit compact JSON summary on stdout
+}
+
+fn read_stdin_all(world : World) -> String {
+  let sb = StringBuilder::with_capacity(1024)
+  while true {
+    match io_read_line(world) {
+      None => break
+      Some(line) => {
+        sb.write_string(line)
+        sb.write_string("\n")
+      }
+    }
+  }
+  sb.to_string()
+}
+
+fn run_bench(world : World) -> Unit {
+  let flange_code =
+    #|flange = box(4, 2, 0.4)
+    #|  | bevel(vertical, 0.25, segs=3)
+    #|  | mat("brushed_steel", color=(0.58, 0.68, 0.78), metallic=0.88, roughness=0.28)
+    #|  | cut(cyl(0.5, 1, segs=24))
+    #|  | cut(cyl(0.18, 1, segs=16), at=[(-1.4,-0.5,0), (-1.4,0.5,0), (1.4,-0.5,0), (1.4,0.5,0)])
+  let t0 = clock_monotonic_us()
+  let sess = dsl::session_new()
+  let _ = match sess.eval(flange_code, true) {
+    Ok(r) => r
+    Err(e) => {
+      io_eprintln(world, "bench error: " + e)
+      return
+    }
+  }
+  let t1 = clock_monotonic_us()
+  let sc = sess.build_scene()
+  let audit = inspect::audit_scene(sc, 0.02)
+  let t2 = clock_monotonic_us()
+  let glb = export::export_scene_glb(sc, true, 35.0, false)
+  let t3 = clock_monotonic_us()
+  let png = preview::render_scene_png(sc, preview::ViewMode::Quad, 800, 600)
+  let t4 = clock_monotonic_us()
+
+  let eval_ms = (t1 - t0).to_double() / 1000.0
+  let audit_ms = (t2 - t1).to_double() / 1000.0
+  let glb_ms = (t3 - t2).to_double() / 1000.0
+  let png_ms = (t4 - t3).to_double() / 1000.0
+  let total_ms = (t4 - t0).to_double() / 1000.0
+  let st = audit.parts[0].stats
+  io_println(world, "{\"bench\":\"5-hole_beveled_flange\",\"watertight\":" +
+    (if st.is_watertight { "true" } else { "false" }) +
+    ",\"genus\":" + st.genus.to_string() +
+    ",\"tris\":" + st.tri_count.to_string() +
+    ",\"eval_csg_ms\":" + inspect::fmt_num(eval_ms) +
+    ",\"audit_ms\":" + inspect::fmt_num(audit_ms) +
+    ",\"glb_export_ms\":" + inspect::fmt_num(glb_ms) +
+    ",\"glb_bytes\":" + glb.length().to_string() +
+    ",\"quad_png_800x600_ms\":" + inspect::fmt_num(png_ms) +
+    ",\"png_bytes\":" + png.length().to_string() +
+    ",\"total_ms\":" + inspect::fmt_num(total_ms) + "}")
+}
+
+fn main(world : World) -> Unit {
+  let args = args_get(world)
+  if args.length() < 2 {
+    io_println(world, usage_text())
+    return
+  }
+  let cmd = args[1]
+  if cmd == "--help" || cmd == "-h" || cmd == "help" {
+    io_println(world, usage_text())
+    return
+  }
+  if cmd == "--version" || cmd == "-V" || cmd == "version" {
+    io_println(world, "chisel 0.1.0 (pure Pion)")
+    return
+  }
+  if cmd == "spec" {
+    io_println(world, dsl::dsl_spec_text())
+    return
+  }
+  if cmd == "mcp" {
+    run_mcp_server(world)
+    return
+  }
+  if cmd == "bench" {
+    run_bench(world)
+    return
+  }
+  if cmd == "eval" || cmd == "render" || cmd == "lint" || cmd == "inspect" {
+    let mut strict = true
+    let mut critique = cmd == "lint" || cmd == "inspect"
+    let mut as_json = cmd == "lint" || cmd == "inspect"
+    let mut z_up = false
+    let mut view = "quad"
+    let mut size_s = "800x600"
+    let mut gap = 0.02
+    let mut input_path = ""
+    let outs : Array[String] = []
+    let mut render_out = ""
+    let mut col_out = ""
+    let mut i = 2
+    while i < args.length() {
+      let a = args[i]
+      if a == "--strict" { strict = true; i = i + 1 }
+      else if a == "--no-strict" { strict = false; i = i + 1 }
+      else if a == "--critique" { critique = true; i = i + 1 }
+      else if a == "--json" { as_json = true; i = i + 1 }
+      else if a == "--z-up" { z_up = true; i = i + 1 }
+      else if a == "--out" || a == "-o" {
+        if i + 1 < args.length() { outs.push(args[i + 1]); i = i + 2 } else { i = i + 1 }
+      } else if a == "--render" {
+        if i + 1 < args.length() { render_out = args[i + 1]; i = i + 2 } else { i = i + 1 }
+      } else if a == "--colliders" {
+        if i + 1 < args.length() { col_out = args[i + 1]; i = i + 2 } else { i = i + 1 }
+      } else if a == "--view" {
+        if i + 1 < args.length() { view = args[i + 1]; i = i + 2 } else { i = i + 1 }
+      } else if a == "--size" {
+        if i + 1 < args.length() { size_s = args[i + 1]; i = i + 2 } else { i = i + 1 }
+      } else if a == "--gap" {
+        if i + 1 < args.length() { gap = args[i + 1].to_double().unwrap_or(0.02); i = i + 2 } else { i = i + 1 }
+      } else {
+        input_path = a
+        i = i + 1
+      }
+    }
+    let src = if input_path == "" || input_path == "-" {
+      read_stdin_all(world)
+    } else {
+      match fs_read(world, input_path) {
+        Ok(s) => s
+        Err(e) => {
+          io_eprintln(world, "error reading `" + input_path + "`: " + e)
+          panic("read failed")
+        }
+      }
+    }
+    let t0 = clock_monotonic_us()
+    let sess = dsl::session_new()
+    let ev = match sess.eval(src, strict) {
+      Ok(r) => r
+      Err(e) => {
+        if as_json {
+          io_println(world, "{\"ok\":false,\"error\":" + j_escape(e) + "}")
+        } else {
+          io_eprintln(world, "error: " + e)
+        }
+        panic("eval failed")
+      }
+    }
+    let sc = sess.build_scene()
+    let (w, h) = parse_size_wh(size_s, 800, 600)
+    if render_out != "" {
+      outs.push(render_out)
+    }
+    if col_out != "" {
+      outs.push(col_out)
+    }
+    let exported_log : Array[String] = []
+    for k in 0..<outs.length() {
+      let p = outs[k]
+      match write_scene_export(world, sc, p, !z_up, ev.approximate, view, w, h) {
+        Ok(n) => exported_log.push("{\"path\":" + j_escape(p) + ",\"bytes\":" + n.to_string() + "}")
+        Err(e) => {
+          io_eprintln(world, "export error: " + e)
+          panic("export failed")
+        }
+      }
+    }
+    let elapsed_ms = (clock_monotonic_us() - t0).to_double() / 1000.0
+    if cmd == "lint" || cmd == "inspect" {
+      let audit = inspect::audit_scene(sc, gap)
+      io_println(world, inspect::scene_audit_to_json(audit))
+      return
+    }
+    let sb = StringBuilder::with_capacity(512)
+    sb.write_string("{\"ok\":true,\"elapsed_ms\":" + inspect::fmt_num(elapsed_ms))
+    sb.write_string(",\"parts\":[")
+    for k in 0..<sc.parts.length() {
+      if k > 0 { sb.write_string(",") }
+      sb.write_string(j_escape(sc.parts[k].name))
+    }
+    sb.write_string("],\"queries\":[")
+    for k in 0..<ev.queries.length() {
+      if k > 0 { sb.write_string(",") }
+      sb.write_string(ev.queries[k])
+    }
+    sb.write_string("],\"exported\":[")
+    for k in 0..<exported_log.length() {
+      if k > 0 { sb.write_string(",") }
+      sb.write_string(exported_log[k])
+    }
+    sb.write_string("]")
+    if critique {
+      let audit = inspect::audit_scene(sc, gap)
+      sb.write_string(",\"audit\":")
+      sb.write_string(inspect::scene_audit_to_json(audit))
+    }
+    sb.write_string("}")
+    io_println(world, sb.to_string())
+    return
+  }
+  io_eprintln(world, "unknown subcommand `" + cmd + "` (run `chisel --help`)")
+}

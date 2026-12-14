@@ -1,0 +1,12 @@
+# Extruded Concave L-Bracket with Centered Mounting Bores & Revolved Bronze Bushing
+
+bracket = extrude([(0, 0), (2.4, 0), (2.4, 0.7), (0.7, 0.7), (0.7, 2.0), (0, 2.0)], 1.2)
+  | center()
+  | cut(cyl(0.22, 2.0, segs=24), at=[(0.45, -0.65, 0)])
+  | cut(cyl(0.22, 2.0, segs=24) | rot(0, 90, 0), at=[(-0.85, 0.45, 0)])
+  | mat("anodized_alu", color=(0.74, 0.78, 0.82), metallic=0.88, roughness=0.28)
+
+# Stepped bronze flange bushing seated flush on top face (z=0.60) concentric with vertical bore
+bushing = revolve([(0.16, 0.0), (0.32, 0.0), (0.32, 0.08), (0.21, 0.08), (0.21, 0.40), (0.16, 0.40), (0.16, 0.0)], segs=28)
+  | move(0.45, -0.65, 0.60)
+  | mat("bronze_bearing", color=(0.78, 0.56, 0.26), metallic=0.90, roughness=0.25)

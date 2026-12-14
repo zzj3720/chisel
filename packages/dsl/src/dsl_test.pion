@@ -1,0 +1,53 @@
+///| Tests for Chisel-Pipe DSL: parsing, multiline pipes, batch cuts, transactional rollback, checkpoints.
+
+import "inspect"
+
+test "dsl flange script with batch bolt holes, bevel, material, and queries" {
+  let code =
+    #|flange = box(4, 2, 0.4)
+    #|  | bevel(vertical, 0.2, segs=2)
+    #|  | mat("brushed_steel", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)
+    #|  | cut(cyl(0.5, 1, segs=24))
+    #|  | cut(cyl(0.2, 1, segs=16), at=[(-1.4,-0.5,0), (-1.4,0.5,0), (1.4,-0.5,0), (1.4,0.5,0)])
+    #|section(flange, 0.0)
+    #|volume(flange)
+  let sess = session_new()
+  let res = match sess.eval(code, true) {
+    Ok(r) => r
+    Err(e) => panic("dsl eval failed: " + e)
+  }
+  debug_assert(res.ok, "eval ok")
+  debug_assert(res.queries.length() == 2, "2 query outputs")
+  let sc = sess.build_scene()
+  debug_assert(sc.parts.length() == 1, "1 visible part")
+  let audit = inspect::audit_scene(sc, 0.02)
+  debug_assert(audit.ok, "flange passes full inspect audit")
+  debug_assert(audit.parts[0].stats.genus == 5, "5 through-holes => genus 5")
+}
+
+test "dsl transactional checkpoint, undo, and multi-part assembly" {
+  let sess = session_new()
+  let _ = match sess.eval("base = box(2, 2, 0.5)", true) {
+    Ok(r) => r
+    Err(e) => panic(e)
+  }
+  sess.checkpoint("v1")
+  let _ = match sess.eval("cap = cyl(0.5, 0.4) | on(base)", true) {
+    Ok(r) => r
+    Err(e) => panic(e)
+  }
+  debug_assert(sess.build_scene().parts.length() == 2, "2 parts after cap")
+  let audit = inspect::audit_scene(sess.build_scene(), 0.02)
+  debug_assert(audit.ok, "flush assembly ok")
+  // Failing script rolls back cleanly without corrupting scene!
+  match sess.eval("bad = unknown_fn(123)", true) {
+    Ok(_) => panic("expected error")
+    Err(_) => ()
+  }
+  debug_assert(sess.build_scene().parts.length() == 2, "rollback preserved 2 parts")
+  let _ = match sess.restore("v1") {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+  debug_assert(sess.build_scene().parts.length() == 1, "checkpoint v1 restored 1 part")
+}

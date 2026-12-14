@@ -1,0 +1,242 @@
+///| Compact self-contained JSON parser & serializer for Chisel CLI and MCP server.
+
+pub enum JVal {
+  JNull
+  JBool(Bool)
+  JNum(Double)
+  JStr(String)
+  JArr(Array[JVal])
+  JObj(Array[(String, JVal)])
+}
+
+pub fn j_escape(s : String) -> String {
+  let sb = StringBuilder::with_capacity(s.length() + 4)
+  sb.write_string("\"")
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 34 { sb.write_string("\\\"") }
+    else if c == 92 { sb.write_string("\\\\") }
+    else if c == 10 { sb.write_string("\\n") }
+    else if c == 13 { sb.write_string("\\r") }
+    else if c == 9 { sb.write_string("\\t") }
+    else if c < 32 { sb.write_string(" ") }
+    else { sb.write_byte(c.to_byte()) }
+  }
+  sb.write_string("\"")
+  sb.to_string()
+}
+
+pub fn j_get(obj : JVal, key : String) -> Option[JVal] {
+  match obj {
+    JObj(fields) => {
+      for i in 0..<fields.length() {
+        if fields[i].0 == key { return Some(fields[i].1) }
+      }
+      None
+    }
+    _ => None
+  }
+}
+
+pub fn j_str(v : Option[JVal], def : String) -> String {
+  match v {
+    Some(JStr(s)) => s
+    _ => def
+  }
+}
+
+pub fn j_bool(v : Option[JVal], def : Bool) -> Bool {
+  match v {
+    Some(JBool(b)) => b
+    _ => def
+  }
+}
+
+pub fn j_num(v : Option[JVal], def : Double) -> Double {
+  match v {
+    Some(JNum(x)) => x
+    _ => def
+  }
+}
+
+pub fn j_stringify_id(v : Option[JVal]) -> String {
+  match v {
+    Some(JStr(s)) => j_escape(s)
+    Some(JNum(x)) => {
+      let ix = x.to_int64()
+      if ix.to_double() == x { ix.to_string() } else { x.to_string() }
+    }
+    _ => "null"
+  }
+}
+
+struct JParser {
+  src : String
+  mut pos : Int
+}
+
+fn jp_ws(self : JParser) -> Unit {
+  let n = self.src.length()
+  while self.pos < n {
+    let c = self.src.code_unit_at(self.pos)
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      self.pos = self.pos + 1
+    } else {
+      break
+    }
+  }
+}
+
+fn jp_str(self : JParser) -> Result[String, String] {
+  if self.pos >= self.src.length() || self.src.code_unit_at(self.pos) != 34 {
+    return Err("expected string")
+  }
+  self.pos = self.pos + 1
+  let n = self.src.length()
+  let sb = StringBuilder::with_capacity(32)
+  while self.pos < n {
+    let c = self.src.code_unit_at(self.pos)
+    self.pos = self.pos + 1
+    if c == 34 {
+      return Ok(sb.to_string())
+    }
+    if c == 92 && self.pos < n {
+      let e = self.src.code_unit_at(self.pos)
+      self.pos = self.pos + 1
+      if e == 110 { sb.write_byte((10).to_byte()) }
+      else if e == 114 { sb.write_byte((13).to_byte()) }
+      else if e == 116 { sb.write_byte((9).to_byte()) }
+      else if e == 34 { sb.write_byte((34).to_byte()) }
+      else if e == 92 { sb.write_byte((92).to_byte()) }
+      else if e == 47 { sb.write_byte((47).to_byte()) }
+      else if e == 117 && self.pos + 4 <= n {
+        // Basic \uXXXX ASCII/BMP decode
+        let hex = self.src.slice(self.pos, self.pos + 4)
+        self.pos = self.pos + 4
+        let mut cp = 0
+        for k in 0..<4 {
+          let h = hex.code_unit_at(k)
+          let d = if h >= 48 && h <= 57 { h - 48 }
+            else if h >= 97 && h <= 102 { h - 87 }
+            else if h >= 65 && h <= 70 { h - 55 }
+            else { 0 }
+          cp = (cp << 4) | d
+        }
+        if cp < 0x80 {
+          sb.write_byte(cp.to_byte())
+        } else if cp < 0x800 {
+          sb.write_byte((0xC0 | (cp >> 6)).to_byte())
+          sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+        } else {
+          sb.write_byte((0xE0 | (cp >> 12)).to_byte())
+          sb.write_byte((0x80 | ((cp >> 6) & 0x3F)).to_byte())
+          sb.write_byte((0x80 | (cp & 0x3F)).to_byte())
+        }
+      } else {
+        sb.write_byte(e.to_byte())
+      }
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  Err("unterminated JSON string")
+}
+
+fn jp_val(self : JParser) -> Result[JVal, String] {
+  jp_ws(self)
+  let n = self.src.length()
+  if self.pos >= n { return Err("unexpected EOF in JSON") }
+  let c = self.src.code_unit_at(self.pos)
+  if c == 34 {
+    return Ok(JVal::JStr(jp_str(self)?))
+  }
+  if c == 123 { // {
+    self.pos = self.pos + 1
+    jp_ws(self)
+    let fields : Array[(String, JVal)] = []
+    if self.pos < n && self.src.code_unit_at(self.pos) == 125 {
+      self.pos = self.pos + 1
+      return Ok(JVal::JObj(fields))
+    }
+    while true {
+      jp_ws(self)
+      let k = jp_str(self)?
+      jp_ws(self)
+      if self.pos >= n || self.src.code_unit_at(self.pos) != 58 {
+        return Err("expected `:` in JSON object")
+      }
+      self.pos = self.pos + 1
+      let v = jp_val(self)?
+      fields.push((k, v))
+      jp_ws(self)
+      if self.pos >= n { return Err("unterminated JSON object") }
+      let sep = self.src.code_unit_at(self.pos)
+      if sep == 44 {
+        self.pos = self.pos + 1
+      } else if sep == 125 {
+        self.pos = self.pos + 1
+        return Ok(JVal::JObj(fields))
+      } else {
+        return Err("expected `,` or `}` in JSON object")
+      }
+    }
+    return Ok(JVal::JObj(fields))
+  }
+  if c == 91 { // [
+    self.pos = self.pos + 1
+    jp_ws(self)
+    let items : Array[JVal] = []
+    if self.pos < n && self.src.code_unit_at(self.pos) == 93 {
+      self.pos = self.pos + 1
+      return Ok(JVal::JArr(items))
+    }
+    while true {
+      items.push(jp_val(self)?)
+      jp_ws(self)
+      if self.pos >= n { return Err("unterminated JSON array") }
+      let sep = self.src.code_unit_at(self.pos)
+      if sep == 44 {
+        self.pos = self.pos + 1
+      } else if sep == 93 {
+        self.pos = self.pos + 1
+        return Ok(JVal::JArr(items))
+      } else {
+        return Err("expected `,` or `]` in JSON array")
+      }
+    }
+    return Ok(JVal::JArr(items))
+  }
+  if c == 116 && self.pos + 4 <= n && self.src.slice(self.pos, self.pos + 4) == "true" {
+    self.pos = self.pos + 4
+    return Ok(JVal::JBool(true))
+  }
+  if c == 102 && self.pos + 5 <= n && self.src.slice(self.pos, self.pos + 5) == "false" {
+    self.pos = self.pos + 5
+    return Ok(JVal::JBool(false))
+  }
+  if c == 110 && self.pos + 4 <= n && self.src.slice(self.pos, self.pos + 4) == "null" {
+    self.pos = self.pos + 4
+    return Ok(JVal::JNull)
+  }
+  // Number
+  let start = self.pos
+  if c == 45 { self.pos = self.pos + 1 }
+  while self.pos < n {
+    let ch = self.src.code_unit_at(self.pos)
+    if (ch >= 48 && ch <= 57) || ch == 46 || ch == 101 || ch == 69 || ch == 43 || ch == 45 {
+      self.pos = self.pos + 1
+    } else {
+      break
+    }
+  }
+  let raw = self.src.slice(start, self.pos)
+  match raw.to_double() {
+    Some(x) => Ok(JVal::JNum(x))
+    None => Err("invalid JSON number `" + raw + "`")
+  }
+}
+
+pub fn json_parse(src : String) -> Result[JVal, String] {
+  let p = JParser::{ src, pos: 0 }
+  jp_val(p)
+}

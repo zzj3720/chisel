@@ -1,0 +1,394 @@
+///| Geometry inspection, craftsmanship lint, 3D clearance, 2D Z-section, and assembly contact graph.
+
+import "geom"
+
+pub enum ContactKind {
+  Intersecting
+  Contact
+  NearGap
+  Disjoint
+}
+
+pub fn ContactKind::to_str(self : ContactKind) -> String {
+  match self {
+    Intersecting => "INTERSECTING"
+    Contact => "CONTACT"
+    NearGap => "NEAR_GAP"
+    Disjoint => "DISJOINT"
+  }
+}
+
+pub struct PairContact {
+  pub part_a : String
+  pub part_b : String
+  pub kind : ContactKind
+  pub clearance : Double
+}
+
+pub struct PartAudit {
+  pub name : String
+  pub stats : geom::TopologyStats
+  pub bounds : geom::Aabb
+  pub pivot : geom::Vec3
+  pub issues : Array[String]
+}
+
+pub struct SceneAudit {
+  pub ok : Bool
+  pub parts : Array[PartAudit]
+  pub contacts : Array[PairContact]
+  pub issues : Array[String]
+}
+
+/// Strict interior penetration test between two closed meshes that have overlapping AABBs.
+/// Returns true iff A and B share positive overlapping volume (not merely flush surface contact).
+fn meshes_strictly_penetrate(
+  a : geom::Mesh,
+  ba : geom::Bvh,
+  b : geom::Mesh,
+  bb : geom::Bvh,
+) -> Bool {
+  let pairs = geom::bvh_overlap_pairs(ba, bb, 1e-6)
+  // 1. Check if any overlapping triangle pair strictly pierces each other's interior
+  for p in 0..<pairs.length() {
+    let (ta, tb) = pairs[p]
+    let a0 = a.vert(a.ti[ta])
+    let a1 = a.vert(a.tj[ta])
+    let a2 = a.vert(a.tk[ta])
+    let b0 = b.vert(b.ti[tb])
+    let b1 = b.vert(b.tj[tb])
+    let b2 = b.vert(b.tk[tb])
+    let na = a1.sub(a0).cross(a2.sub(a0)).norm()
+    let nb = b1.sub(b0).cross(b2.sub(b0)).norm()
+    if na.len_sq() < 0.5 || nb.len_sq() < 0.5 { continue }
+    let da = na.dot(a0)
+    let db = nb.dot(b0)
+    let db0 = na.dot(b0) - da
+    let db1 = na.dot(b1) - da
+    let db2 = na.dot(b2) - da
+    let b_straddles =
+      (db0 > 1e-4 || db1 > 1e-4 || db2 > 1e-4) &&
+      (db0 < -1e-4 || db1 < -1e-4 || db2 < -1e-4)
+    if !b_straddles { continue }
+    let da0 = nb.dot(a0) - db
+    let da1 = nb.dot(a1) - db
+    let da2 = nb.dot(a2) - db
+    let a_straddles =
+      (da0 > 1e-4 || da1 > 1e-4 || da2 > 1e-4) &&
+      (da0 < -1e-4 || da1 < -1e-4 || da2 < -1e-4)
+    if !a_straddles { continue }
+    // Both planes straddle: sample midpoint of edge crossing of B against A's plane
+    let b_vs : Array[geom::Vec3] = [b0, b1, b2]
+    let b_ds : Array[Double] = [db0, db1, db2]
+    for k in 0..<3 {
+      let s0 = b_ds[k]
+      let s1 = b_ds[(k + 1) % 3]
+      if (s0 > 1e-4 && s1 < -1e-4) || (s0 < -1e-4 && s1 > 1e-4) {
+        let t = s0 / (s0 - s1)
+        let hit = b_vs[k].lerp(b_vs[(k + 1) % 3], t)
+        // Check if hit lies strictly inside triangle A (distance to A <= 1e-5)
+        if geom::point_tri_dist_sq(hit, a0, a1, a2) <= 1e-9 {
+          // Verify the segment actually penetrates to the interior side of A
+          let dir_pt = b_vs[k].lerp(b_vs[(k + 1) % 3], geom::clamp_d(t + 0.05, 0.0, 1.0))
+          let dir_pt2 = b_vs[k].lerp(b_vs[(k + 1) % 3], geom::clamp_d(t - 0.05, 0.0, 1.0))
+          if geom::bvh_point_dist_sq(a, ba, dir_pt) > 1e-9 && geom::mesh_winding_number(a, dir_pt) > 0.5 {
+            return true
+          }
+          if geom::bvh_point_dist_sq(a, ba, dir_pt2) > 1e-9 && geom::mesh_winding_number(a, dir_pt2) > 0.5 {
+            return true
+          }
+        }
+      }
+    }
+  }
+  // 2. Check if any vertex or triangle centroid of A lies strictly inside B (away from B's surface)
+  let bb_box = b.bounds()
+  for i in 0..<a.vert_count() {
+    let p = a.vert(i)
+    if p.x <= bb_box.min_x + 1e-4 || p.x >= bb_box.max_x - 1e-4 ||
+      p.y <= bb_box.min_y + 1e-4 || p.y >= bb_box.max_y - 1e-4 ||
+      p.z <= bb_box.min_z + 1e-4 || p.z >= bb_box.max_z - 1e-4 {
+      continue
+    }
+    if geom::bvh_point_dist_sq(b, bb, p) > 1e-8 && geom::mesh_winding_number(b, p) > 0.5 {
+      return true
+    }
+  }
+  let ba_box = a.bounds()
+  for i in 0..<b.vert_count() {
+    let p = b.vert(i)
+    if p.x <= ba_box.min_x + 1e-4 || p.x >= ba_box.max_x - 1e-4 ||
+      p.y <= ba_box.min_y + 1e-4 || p.y >= ba_box.max_y - 1e-4 ||
+      p.z <= ba_box.min_z + 1e-4 || p.z >= ba_box.max_z - 1e-4 {
+      continue
+    }
+    if geom::bvh_point_dist_sq(a, ba, p) > 1e-8 && geom::mesh_winding_number(a, p) > 0.5 {
+      return true
+    }
+  }
+  // 3. Check triangle centroids pushed slightly inward along -normal (handles identical/nested solids!)
+  let sample_step_a = geom::max_i(1, a.tri_count() / 64)
+  let mut t = 0
+  while t < a.tri_count() {
+    let c = a.tri_centroid(t)
+    let n = a.tri_normal(t)
+    let pin = c.sub(n.scale(1e-3))
+    if geom::bvh_point_dist_sq(b, bb, pin) > 1e-9 &&
+      geom::mesh_winding_number(a, pin) > 0.5 &&
+      geom::mesh_winding_number(b, pin) > 0.5 {
+      return true
+    }
+    t = t + sample_step_a
+  }
+  false
+}
+
+/// Classify pairwise spatial relationship & exact 3D clearance between two parts.
+pub fn analyze_pair_contact(
+  name_a : String,
+  a : geom::Mesh,
+  name_b : String,
+  b : geom::Mesh,
+  near_gap_thresh : Double,
+) -> PairContact {
+  let contact_tol = 1e-3
+  let box_a = a.bounds()
+  let box_b = b.bounds()
+  if box_a.is_empty() || box_b.is_empty() {
+    return PairContact::{ part_a: name_a, part_b: name_b, kind: ContactKind::Disjoint, clearance: 1e30 }
+  }
+  let ba = geom::bvh_build(a)
+  let bb = geom::bvh_build(b)
+  let dist = geom::bvh_mesh_surface_dist(a, ba, b, bb)
+  if dist > contact_tol {
+    // Check nested containment (one solid completely inside the other)
+    if box_a.overlaps(box_b, 0.0) {
+      if a.tri_count() > 0 && geom::mesh_winding_number(b, a.tri_centroid(0)) > 0.5 {
+        return PairContact::{ part_a: name_a, part_b: name_b, kind: ContactKind::Intersecting, clearance: -dist }
+      }
+      if b.tri_count() > 0 && geom::mesh_winding_number(a, b.tri_centroid(0)) > 0.5 {
+        return PairContact::{ part_a: name_a, part_b: name_b, kind: ContactKind::Intersecting, clearance: -dist }
+      }
+    }
+    if dist <= near_gap_thresh {
+      return PairContact::{ part_a: name_a, part_b: name_b, kind: ContactKind::NearGap, clearance: dist }
+    }
+    return PairContact::{ part_a: name_a, part_b: name_b, kind: ContactKind::Disjoint, clearance: dist }
+  }
+  if meshes_strictly_penetrate(a, ba, b, bb) {
+    PairContact::{ part_a: name_a, part_b: name_b, kind: ContactKind::Intersecting, clearance: -0.001 }
+  } else {
+    PairContact::{ part_a: name_a, part_b: name_b, kind: ContactKind::Contact, clearance: 0.0 }
+  }
+}
+
+/// Compute 3D minimum clearance between two meshes (< 0 if intersecting, 0 if touching, > 0 if separated).
+pub fn clearance_3d(a : geom::Mesh, b : geom::Mesh) -> Double {
+  analyze_pair_contact("a", a, "b", b, 0.05).clearance
+}
+
+/// Slice a mesh horizontally at Z = `z_plane` and compute enclosed cross-section area (Green's theorem).
+pub fn section_area_z(mesh : geom::Mesh, z_plane : Double) -> (Int, Double) {
+  let segs : Array[(geom::Vec2, geom::Vec2)] = []
+  let nt = mesh.tri_count()
+  for t in 0..<nt {
+    let a = mesh.vert(mesh.ti[t])
+    let b = mesh.vert(mesh.tj[t])
+    let c = mesh.vert(mesh.tk[t])
+    let da = a.z - z_plane
+    let db = b.z - z_plane
+    let dc = c.z - z_plane
+    let pts : Array[geom::Vec2] = []
+    let vs : Array[geom::Vec3] = [a, b, c]
+    let ds : Array[Double] = [da, db, dc]
+    for k in 0..<3 {
+      let d0 = ds[k]
+      let d1 = ds[(k + 1) % 3]
+      if (d0 >= 0.0 && d1 < 0.0) || (d0 < 0.0 && d1 >= 0.0) {
+        let u = d0 / (d0 - d1)
+        let p = vs[k].lerp(vs[(k + 1) % 3], u)
+        pts.push(geom::vec2(p.x, p.y))
+      }
+    }
+    if pts.length() == 2 {
+      // Orient segment so interior of solid lies to the left (using triangle normal projected to XY)
+      let n = mesh.tri_normal(t)
+      let p0 = pts[0]
+      let p1 = pts[1]
+      let d = p1.sub(p0)
+      // Outward 2D normal should be (dy, -dx) for CCW loop => dot((dy, -dx), (nx, ny)) > 0
+      if d.y * n.x - d.x * n.y >= 0.0 {
+        segs.push((p0, p1))
+      } else {
+        segs.push((p1, p0))
+      }
+    }
+  }
+  let mut area2 = 0.0
+  for i in 0..<segs.length() {
+    let (p0, p1) = segs[i]
+    area2 = area2 + (p0.x * p1.y - p1.x * p0.y)
+  }
+  (segs.length(), math_abs(area2) * 0.5)
+}
+
+pub fn audit_part(part : geom::Part) -> PartAudit {
+  let stats = part.mesh.audit_topology()
+  let bounds = part.mesh.bounds()
+  let issues : Array[String] = []
+  if stats.tri_count == 0 {
+    issues.push("empty mesh (0 triangles)")
+  } else {
+    if stats.boundary_edges > 0 {
+      issues.push("non-watertight: " + stats.boundary_edges.to_string() + " open boundary edges")
+    }
+    if stats.non_manifold_edges > 0 {
+      issues.push("non-manifold: " + stats.non_manifold_edges.to_string() + " edges with != 2 incident faces")
+    }
+    if stats.degenerate_tris > 0 {
+      issues.push("degenerate triangles: " + stats.degenerate_tris.to_string())
+    }
+    if !stats.is_positive_volume {
+      issues.push("inverted winding or zero volume: signed_volume=" + stats.signed_volume.to_string())
+    }
+  }
+  PartAudit::{ name: part.name, stats, bounds, pivot: part.pivot, issues }
+}
+
+pub fn audit_scene(scene : geom::Scene, near_gap_thresh : Double) -> SceneAudit {
+  let parts : Array[PartAudit] = Array::with_capacity(scene.parts.length())
+  let issues : Array[String] = []
+  for i in 0..<scene.parts.length() {
+    if !scene.parts[i].visible { continue }
+    let pa = audit_part(scene.parts[i])
+    for k in 0..<pa.issues.length() {
+      issues.push(pa.name + ": " + pa.issues[k])
+    }
+    parts.push(pa)
+  }
+  let contacts : Array[PairContact] = []
+  let vis : Array[geom::Part] = []
+  for i in 0..<scene.parts.length() {
+    if scene.parts[i].visible { vis.push(scene.parts[i]) }
+  }
+  for i in 0..<vis.length() {
+    for j in (i + 1)..<vis.length() {
+      let pc = analyze_pair_contact(
+        vis[i].name,
+        vis[i].mesh,
+        vis[j].name,
+        vis[j].mesh,
+        near_gap_thresh,
+      )
+      match pc.kind {
+        Intersecting => issues.push("assembly intersection: " + pc.part_a + " <-> " + pc.part_b)
+        NearGap => issues.push("near gap (" + fmt_num(pc.clearance) + "): " + pc.part_a + " <-> " + pc.part_b)
+        _ => ()
+      }
+      contacts.push(pc)
+    }
+  }
+  SceneAudit::{ ok: issues.length() == 0, parts, contacts, issues }
+}
+
+fn json_esc(s : String) -> String {
+  let sb = StringBuilder::with_capacity(s.length() + 4)
+  sb.write_string("\"")
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 34 {
+      sb.write_string("\\\"")
+    } else if c == 92 {
+      sb.write_string("\\\\")
+    } else if c == 10 {
+      sb.write_string("\\n")
+    } else if c == 13 {
+      sb.write_string("\\r")
+    } else if c == 9 {
+      sb.write_string("\\t")
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.write_string("\"")
+  sb.to_string()
+}
+
+pub fn fmt_num(v : Double) -> String {
+  let r = math_round(v * 100000.0) / 100000.0
+  let clean = if math_abs(r) < 1e-12 { 0.0 } else { r }
+  clean.to_string()
+}
+
+pub fn part_audit_to_json(pa : PartAudit) -> String {
+  let sb = StringBuilder::with_capacity(256)
+  let s = pa.stats
+  let b = pa.bounds
+  sb.write_string("{\"name\":")
+  sb.write_string(json_esc(pa.name))
+  sb.write_string(",\"verts\":")
+  sb.write_string(s.vert_count.to_string())
+  sb.write_string(",\"tris\":")
+  sb.write_string(s.tri_count.to_string())
+  sb.write_string(",\"edges\":")
+  sb.write_string(s.edge_count.to_string())
+  sb.write_string(",\"watertight\":")
+  sb.write_string(if s.is_watertight { "true" } else { "false" })
+  sb.write_string(",\"manifold\":")
+  sb.write_string(if s.is_manifold { "true" } else { "false" })
+  sb.write_string(",\"boundary_edges\":")
+  sb.write_string(s.boundary_edges.to_string())
+  sb.write_string(",\"non_manifold_edges\":")
+  sb.write_string(s.non_manifold_edges.to_string())
+  sb.write_string(",\"genus\":")
+  sb.write_string(s.genus.to_string())
+  sb.write_string(",\"volume\":")
+  sb.write_string(fmt_num(s.signed_volume))
+  sb.write_string(",\"area\":")
+  sb.write_string(fmt_num(s.surface_area))
+  sb.write_string(",\"bounds\":{\"min\":[")
+  sb.write_string(fmt_num(b.min_x) + "," + fmt_num(b.min_y) + "," + fmt_num(b.min_z))
+  sb.write_string("],\"max\":[")
+  sb.write_string(fmt_num(b.max_x) + "," + fmt_num(b.max_y) + "," + fmt_num(b.max_z))
+  sb.write_string("]},\"pivot\":[")
+  sb.write_string(fmt_num(pa.pivot.x) + "," + fmt_num(pa.pivot.y) + "," + fmt_num(pa.pivot.z))
+  sb.write_string("],\"issues\":[")
+  for i in 0..<pa.issues.length() {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string(json_esc(pa.issues[i]))
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}
+
+pub fn scene_audit_to_json(audit : SceneAudit) -> String {
+  let sb = StringBuilder::with_capacity(512)
+  sb.write_string("{\"ok\":")
+  sb.write_string(if audit.ok { "true" } else { "false" })
+  sb.write_string(",\"parts\":[")
+  for i in 0..<audit.parts.length() {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string(part_audit_to_json(audit.parts[i]))
+  }
+  sb.write_string("],\"contacts\":[")
+  for i in 0..<audit.contacts.length() {
+    if i > 0 { sb.write_string(",") }
+    let c = audit.contacts[i]
+    sb.write_string("{\"a\":")
+    sb.write_string(json_esc(c.part_a))
+    sb.write_string(",\"b\":")
+    sb.write_string(json_esc(c.part_b))
+    sb.write_string(",\"kind\":")
+    sb.write_string(json_esc(c.kind.to_str()))
+    sb.write_string(",\"clearance\":")
+    sb.write_string(fmt_num(c.clearance))
+    sb.write_string("}")
+  }
+  sb.write_string("],\"issues\":[")
+  for i in 0..<audit.issues.length() {
+    if i > 0 { sb.write_string(",") }
+    sb.write_string(json_esc(audit.issues[i]))
+  }
+  sb.write_string("]}")
+  sb.to_string()
+}

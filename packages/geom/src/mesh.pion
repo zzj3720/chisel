@@ -1,0 +1,716 @@
+///| SoA Double-precision manifold Mesh, Material, Scene, and topological invariants.
+
+pub val struct Material {
+  name : String
+  r : Double
+  g : Double
+  b : Double
+  metallic : Double
+  roughness : Double
+  emissive_r : Double
+  emissive_g : Double
+  emissive_b : Double
+}
+
+pub fn material_default() -> Material {
+  Material::{
+    name: "default",
+    r: 0.72,
+    g: 0.74,
+    b: 0.77,
+    metallic: 0.1,
+    roughness: 0.55,
+    emissive_r: 0.0,
+    emissive_g: 0.0,
+    emissive_b: 0.0,
+  }
+}
+
+pub fn material_pbr(
+  name : String,
+  r : Double,
+  g : Double,
+  b : Double,
+  metallic : Double,
+  roughness : Double,
+) -> Material {
+  Material::{
+    name,
+    r: clamp_d(r, 0.0, 1.0),
+    g: clamp_d(g, 0.0, 1.0),
+    b: clamp_d(b, 0.0, 1.0),
+    metallic: clamp_d(metallic, 0.0, 1.0),
+    roughness: clamp_d(roughness, 0.04, 1.0),
+    emissive_r: 0.0,
+    emissive_g: 0.0,
+    emissive_b: 0.0,
+  }
+}
+
+pub fn material_emissive(
+  name : String,
+  r : Double,
+  g : Double,
+  b : Double,
+  metallic : Double,
+  roughness : Double,
+  er : Double,
+  eg : Double,
+  eb : Double,
+) -> Material {
+  Material::{
+    name,
+    r: clamp_d(r, 0.0, 1.0),
+    g: clamp_d(g, 0.0, 1.0),
+    b: clamp_d(b, 0.0, 1.0),
+    metallic: clamp_d(metallic, 0.0, 1.0),
+    roughness: clamp_d(roughness, 0.04, 1.0),
+    emissive_r: max_d(er, 0.0),
+    emissive_g: max_d(eg, 0.0),
+    emissive_b: max_d(eb, 0.0),
+  }
+}
+
+/// Structure-of-Arrays (SoA) double-precision triangle mesh.
+/// Zero heap objects per vertex/triangle for fast CSG, bevel, and export.
+pub struct Mesh {
+  vx : Array[Double]
+  vy : Array[Double]
+  vz : Array[Double]
+  ti : Array[Int]
+  tj : Array[Int]
+  tk : Array[Int]
+  mat_ids : Array[Int]
+  face_groups : Array[Int]
+  materials : Array[Material]
+}
+
+pub fn mesh_new() -> Mesh {
+  let mats : Array[Material] = [material_default()]
+  Mesh::{
+    vx: Array::with_capacity(64),
+    vy: Array::with_capacity(64),
+    vz: Array::with_capacity(64),
+    ti: Array::with_capacity(128),
+    tj: Array::with_capacity(128),
+    tk: Array::with_capacity(128),
+    mat_ids: Array::with_capacity(128),
+    face_groups: Array::with_capacity(128),
+    materials: mats,
+  }
+}
+
+pub fn Mesh::copy(self : Mesh) -> Mesh {
+  Mesh::{
+    vx: self.vx.copy(),
+    vy: self.vy.copy(),
+    vz: self.vz.copy(),
+    ti: self.ti.copy(),
+    tj: self.tj.copy(),
+    tk: self.tk.copy(),
+    mat_ids: self.mat_ids.copy(),
+    face_groups: self.face_groups.copy(),
+    materials: self.materials.copy(),
+  }
+}
+
+pub fn Mesh::vert_count(self : Mesh) -> Int {
+  self.vx.length()
+}
+
+pub fn Mesh::tri_count(self : Mesh) -> Int {
+  self.ti.length()
+}
+
+pub fn Mesh::vert(self : Mesh, idx : Int) -> Vec3 {
+  Vec3::{ x: self.vx[idx], y: self.vy[idx], z: self.vz[idx] }
+}
+
+pub fn Mesh::add_vert(self : Mesh, x : Double, y : Double, z : Double) -> Int {
+  let idx = self.vx.length()
+  self.vx.push(x)
+  self.vy.push(y)
+  self.vz.push(z)
+  idx
+}
+
+pub fn Mesh::add_vec3(self : Mesh, p : Vec3) -> Int {
+  self.add_vert(p.x, p.y, p.z)
+}
+
+pub fn Mesh::add_tri(
+  self : Mesh,
+  i : Int,
+  j : Int,
+  k : Int,
+  mat_id : Int,
+  group : Int,
+) -> Unit {
+  if i == j || j == k || k == i {
+    return
+  }
+  self.ti.push(i)
+  self.tj.push(j)
+  self.tk.push(k)
+  self.mat_ids.push(mat_id)
+  self.face_groups.push(group)
+}
+
+pub fn Mesh::add_quad(
+  self : Mesh,
+  a : Int,
+  b : Int,
+  c : Int,
+  d : Int,
+  mat_id : Int,
+  group : Int,
+) -> Unit {
+  self.add_tri(a, b, c, mat_id, group)
+  self.add_tri(a, c, d, mat_id, group)
+}
+
+pub fn Mesh::ensure_material(self : Mesh, mat : Material) -> Int {
+  for i in 0..<self.materials.length() {
+    let m = self.materials[i]
+    if m.name == mat.name &&
+      math_abs(m.r - mat.r) < 1e-6 &&
+      math_abs(m.g - mat.g) < 1e-6 &&
+      math_abs(m.b - mat.b) < 1e-6 &&
+      math_abs(m.metallic - mat.metallic) < 1e-6 &&
+      math_abs(m.roughness - mat.roughness) < 1e-6 &&
+      math_abs(m.emissive_r - mat.emissive_r) < 1e-6 &&
+      math_abs(m.emissive_g - mat.emissive_g) < 1e-6 &&
+      math_abs(m.emissive_b - mat.emissive_b) < 1e-6 {
+      return i
+    }
+  }
+  let idx = self.materials.length()
+  self.materials.push(mat)
+  idx
+}
+
+pub fn Mesh::with_material(self : Mesh, mat : Material) -> Mesh {
+  let out = self.copy()
+  out.materials.clear()
+  out.materials.push(mat)
+  for t in 0..<out.mat_ids.length() {
+    out.mat_ids[t] = 0
+  }
+  out
+}
+
+pub fn Mesh::bounds(self : Mesh) -> Aabb {
+  let mut b = aabb_empty()
+  for i in 0..<self.vx.length() {
+    b = b.include_pt(Vec3::{ x: self.vx[i], y: self.vy[i], z: self.vz[i] })
+  }
+  b
+}
+
+pub fn Mesh::tri_aabb(self : Mesh, t : Int) -> Aabb {
+  let a = self.vert(self.ti[t])
+  let b = self.vert(self.tj[t])
+  let c = self.vert(self.tk[t])
+  Aabb::{
+    min_x: min_d(a.x, min_d(b.x, c.x)),
+    min_y: min_d(a.y, min_d(b.y, c.y)),
+    min_z: min_d(a.z, min_d(b.z, c.z)),
+    max_x: max_d(a.x, max_d(b.x, c.x)),
+    max_y: max_d(a.y, max_d(b.y, c.y)),
+    max_z: max_d(a.z, max_d(b.z, c.z)),
+  }
+}
+
+pub fn Mesh::tri_cross(self : Mesh, t : Int) -> Vec3 {
+  let a = self.vert(self.ti[t])
+  let b = self.vert(self.tj[t])
+  let c = self.vert(self.tk[t])
+  b.sub(a).cross(c.sub(a))
+}
+
+pub fn Mesh::tri_normal(self : Mesh, t : Int) -> Vec3 {
+  self.tri_cross(t).norm()
+}
+
+pub fn Mesh::tri_area(self : Mesh, t : Int) -> Double {
+  self.tri_cross(t).len() * 0.5
+}
+
+pub fn Mesh::tri_centroid(self : Mesh, t : Int) -> Vec3 {
+  let a = self.vert(self.ti[t])
+  let b = self.vert(self.tj[t])
+  let c = self.vert(self.tk[t])
+  Vec3::{
+    x: (a.x + b.x + c.x) / 3.0,
+    y: (a.y + b.y + c.y) / 3.0,
+    z: (a.z + b.z + c.z) / 3.0,
+  }
+}
+
+pub fn Mesh::signed_volume(self : Mesh) -> Double {
+  let mut vol6 = 0.0
+  for t in 0..<self.ti.length() {
+    let a = self.vert(self.ti[t])
+    let b = self.vert(self.tj[t])
+    let c = self.vert(self.tk[t])
+    vol6 = vol6 + a.dot(b.cross(c))
+  }
+  vol6 / 6.0
+}
+
+pub fn Mesh::surface_area(self : Mesh) -> Double {
+  let mut area = 0.0
+  for t in 0..<self.ti.length() {
+    area = area + self.tri_area(t)
+  }
+  area
+}
+
+pub fn Mesh::flip_winding(self : Mesh) -> Mesh {
+  let out = self.copy()
+  for t in 0..<out.ti.length() {
+    let tmp = out.tj[t]
+    out.tj[t] = out.tk[t]
+    out.tk[t] = tmp
+  }
+  out
+}
+
+pub fn Mesh::transform(self : Mesh, mat : Mat4) -> Mesh {
+  let out = self.copy()
+  let n = out.vx.length()
+  for i in 0..<n {
+    let p = mat.apply_point(Vec3::{ x: out.vx[i], y: out.vy[i], z: out.vz[i] })
+    out.vx[i] = p.x
+    out.vy[i] = p.y
+    out.vz[i] = p.z
+  }
+  if mat.det3() < 0.0 {
+    for t in 0..<out.ti.length() {
+      let tmp = out.tj[t]
+      out.tj[t] = out.tk[t]
+      out.tk[t] = tmp
+    }
+  }
+  out
+}
+
+pub fn Mesh::merge(self : Mesh, other : Mesh) -> Mesh {
+  let out = self.copy()
+  let v_off = out.vx.length()
+  let mat_remap : Array[Int] = Array::with_capacity(other.materials.length())
+  for i in 0..<other.materials.length() {
+    mat_remap.push(out.ensure_material(other.materials[i]))
+  }
+  let mut max_g = -1
+  for i in 0..<out.face_groups.length() {
+    if out.face_groups[i] > max_g {
+      max_g = out.face_groups[i]
+    }
+  }
+  let g_off = max_g + 1
+  for i in 0..<other.vx.length() {
+    out.vx.push(other.vx[i])
+    out.vy.push(other.vy[i])
+    out.vz.push(other.vz[i])
+  }
+  for t in 0..<other.ti.length() {
+    let mid = if other.mat_ids[t] >= 0 && other.mat_ids[t] < mat_remap.length() {
+      mat_remap[other.mat_ids[t]]
+    } else {
+      0
+    }
+    let grp = if other.face_groups[t] >= 0 {
+      other.face_groups[t] + g_off
+    } else {
+      -1
+    }
+    out.add_tri(
+      other.ti[t] + v_off,
+      other.tj[t] + v_off,
+      other.tk[t] + v_off,
+      mid,
+      grp,
+    )
+  }
+  out
+}
+
+/// Quantized spatial vertex welding + degenerate & opposing-face removal.
+pub fn Mesh::weld(self : Mesh, eps : Double) -> Mesh {
+  let cell_sz = if eps > 1e-12 { eps * 4.0 } else { 1e-8 }
+  let inv = 1.0 / cell_sz
+  let eps_sq = eps * eps
+  let grid : Map[(Int, Int, Int), Array[Int]] = Map::new()
+  let remap : Array[Int] = Array::make(self.vx.length(), -1)
+  let out = mesh_new()
+  out.materials.clear()
+  for i in 0..<self.materials.length() {
+    out.materials.push(self.materials[i])
+  }
+  if out.materials.length() == 0 {
+    out.materials.push(material_default())
+  }
+  for i in 0..<self.vx.length() {
+    let x = self.vx[i]
+    let y = self.vy[i]
+    let z = self.vz[i]
+    let gx = math_floor(x * inv).to_int()
+    let gy = math_floor(y * inv).to_int()
+    let gz = math_floor(z * inv).to_int()
+    let mut found = -1
+    for dx in -1..=1 {
+      if found >= 0 {
+        break
+      }
+      for dy in -1..=1 {
+        if found >= 0 {
+          break
+        }
+        for dz in -1..=1 {
+          if found >= 0 {
+            break
+          }
+          match grid.get((gx + dx, gy + dy, gz + dz)) {
+            Some(bucket) => {
+              for k in 0..<bucket.length() {
+                let vid = bucket[k]
+                let ox = out.vx[vid] - x
+                let oy = out.vy[vid] - y
+                let oz = out.vz[vid] - z
+                if ox * ox + oy * oy + oz * oz <= eps_sq {
+                  found = vid
+                  break
+                }
+              }
+            }
+            None => ()
+          }
+        }
+      }
+    }
+    if found >= 0 {
+      remap[i] = found
+    } else {
+      let nid = out.add_vert(x, y, z)
+      remap[i] = nid
+      let key = (gx, gy, gz)
+      match grid.get(key) {
+        Some(bucket) => bucket.push(nid)
+        None => {
+          let b : Array[Int] = [nid]
+          grid.set(key, b)
+        }
+      }
+    }
+  }
+  // Emit non-degenerate triangles, canceling exact opposing duplicates
+  let tri_seen : Map[(Int, Int, Int), Int] = Map::new()
+  let keep : Array[Bool] = Array::make(self.ti.length(), true)
+  let nti : Array[Int] = Array::with_capacity(self.ti.length())
+  let ntj : Array[Int] = Array::with_capacity(self.ti.length())
+  let ntk : Array[Int] = Array::with_capacity(self.ti.length())
+  let nmid : Array[Int] = Array::with_capacity(self.ti.length())
+  let ngrp : Array[Int] = Array::with_capacity(self.ti.length())
+  for t in 0..<self.ti.length() {
+    let mut a = remap[self.ti[t]]
+    let mut b = remap[self.tj[t]]
+    let mut c = remap[self.tk[t]]
+    if a == b || b == c || c == a {
+      continue
+    }
+    // Canonical cyclic rotation so smallest vertex index is first
+    if b < a && b < c {
+      let tmp = a
+      a = b
+      b = c
+      c = tmp
+    } else if c < a && c < b {
+      let tmp = c
+      c = b
+      b = a
+      a = tmp
+    }
+    // Check area > 1e-14
+    let pa = out.vert(a)
+    let pb = out.vert(b)
+    let pc = out.vert(c)
+    if pb.sub(pa).cross(pc.sub(pa)).len_sq() <= 1e-24 {
+      continue
+    }
+    let idx = nti.length()
+    // Check opposing triangle (a, c, b)
+    match tri_seen.get((a, c, b)) {
+      Some(opp) if keep[opp] => {
+        keep[opp] = false
+        tri_seen.remove((a, c, b))
+        continue
+      }
+      _ => ()
+    }
+    // Check identical duplicate (a, b, c)
+    match tri_seen.get((a, b, c)) {
+      Some(dup) if keep[dup] => continue
+      _ => ()
+    }
+    tri_seen.set((a, b, c), idx)
+    nti.push(a)
+    ntj.push(b)
+    ntk.push(c)
+    nmid.push(self.mat_ids[t])
+    ngrp.push(self.face_groups[t])
+    if idx >= keep.length() {
+      keep.push(true)
+    } else {
+      keep[idx] = true
+    }
+  }
+  for t in 0..<nti.length() {
+    if keep[t] {
+      out.add_tri(nti[t], ntj[t], ntk[t], nmid[t], ngrp[t])
+    }
+  }
+  out.compact_unused_verts()
+}
+
+pub fn Mesh::compact_unused_verts(self : Mesh) -> Mesh {
+  let used : Array[Int] = Array::make(self.vx.length(), -1)
+  let out = mesh_new()
+  out.materials.clear()
+  for i in 0..<self.materials.length() {
+    out.materials.push(self.materials[i])
+  }
+  if out.materials.length() == 0 {
+    out.materials.push(material_default())
+  }
+  for t in 0..<self.ti.length() {
+    let i0 = self.ti[t]
+    let i1 = self.tj[t]
+    let i2 = self.tk[t]
+    if used[i0] < 0 {
+      used[i0] = out.add_vert(self.vx[i0], self.vy[i0], self.vz[i0])
+    }
+    if used[i1] < 0 {
+      used[i1] = out.add_vert(self.vx[i1], self.vy[i1], self.vz[i1])
+    }
+    if used[i2] < 0 {
+      used[i2] = out.add_vert(self.vx[i2], self.vy[i2], self.vz[i2])
+    }
+    out.add_tri(used[i0], used[i1], used[i2], self.mat_ids[t], self.face_groups[t])
+  }
+  out
+}
+
+pub struct TopologyStats {
+  pub vert_count : Int
+  pub tri_count : Int
+  pub edge_count : Int
+  pub boundary_edges : Int
+  pub non_manifold_edges : Int
+  pub degenerate_tris : Int
+  pub components : Int
+  pub euler_chi : Int
+  pub genus : Int
+  pub signed_volume : Double
+  pub surface_area : Double
+  pub is_watertight : Bool
+  pub is_manifold : Bool
+  pub is_positive_volume : Bool
+}
+
+fn uf_find(parent : Array[Int], x : Int) -> Int {
+  let mut r = x
+  while parent[r] != r {
+    r = parent[r]
+  }
+  let mut cur = x
+  while parent[cur] != r {
+    let nxt = parent[cur]
+    parent[cur] = r
+    cur = nxt
+  }
+  r
+}
+
+fn uf_union(parent : Array[Int], a : Int, b : Int) -> Unit {
+  let ra = uf_find(parent, a)
+  let rb = uf_find(parent, b)
+  if ra != rb {
+    parent[rb] = ra
+  }
+}
+
+pub fn Mesh::audit_topology(self : Mesh) -> TopologyStats {
+  let nv = self.vx.length()
+  let nt = self.ti.length()
+  let dir_edges : Map[(Int, Int), Int] = Map::with_capacity(nt * 3)
+  let undir_edges : Map[(Int, Int), Int] = Map::with_capacity(nt * 2)
+  let parent : Array[Int] = Array::with_capacity(nv)
+  let used_v : Array[Bool] = Array::make(nv, false)
+  for i in 0..<nv {
+    parent.push(i)
+  }
+  let mut degen = 0
+  let mut vol6 = 0.0
+  let mut area = 0.0
+  for t in 0..<nt {
+    let a = self.ti[t]
+    let b = self.tj[t]
+    let c = self.tk[t]
+    if a == b || b == c || c == a {
+      degen = degen + 1
+      continue
+    }
+    used_v[a] = true
+    used_v[b] = true
+    used_v[c] = true
+    uf_union(parent, a, b)
+    uf_union(parent, b, c)
+    let pa = self.vert(a)
+    let pb = self.vert(b)
+    let pc = self.vert(c)
+    let cr = pb.sub(pa).cross(pc.sub(pa))
+    let len = cr.len()
+    if len <= 1e-12 {
+      degen = degen + 1
+    }
+    area = area + len * 0.5
+    vol6 = vol6 + pa.dot(pb.cross(pc))
+    // Register 3 directed half-edges
+    let es : Array[(Int, Int)] = [(a, b), (b, c), (c, a)]
+    for k in 0..<3 {
+      let (u, v) = es[k]
+      let dc = dir_edges.get((u, v)).unwrap_or(0)
+      dir_edges.set((u, v), dc + 1)
+      let uk = if u < v { (u, v) } else { (v, u) }
+      let uc = undir_edges.get(uk).unwrap_or(0)
+      undir_edges.set(uk, uc + 1)
+    }
+  }
+  let mut boundary = 0
+  let mut non_manifold = 0
+  let edge_keys = undir_edges.keys()
+  let ne = edge_keys.length()
+  for k in 0..<ne {
+    let (u, v) = edge_keys[k]
+    let fwd = dir_edges.get((u, v)).unwrap_or(0)
+    let rev = dir_edges.get((v, u)).unwrap_or(0)
+    let total = fwd + rev
+    if total == 1 {
+      boundary = boundary + 1
+    } else if total == 2 && fwd == 1 && rev == 1 {
+      ()
+    } else {
+      non_manifold = non_manifold + 1
+    }
+  }
+  let mut active_v = 0
+  let mut comps = 0
+  for i in 0..<nv {
+    if used_v[i] {
+      active_v = active_v + 1
+      if uf_find(parent, i) == i {
+        comps = comps + 1
+      }
+    }
+  }
+  let chi = active_v - ne + nt
+  let genus = if boundary == 0 && non_manifold == 0 && comps > 0 {
+    (2 * comps - chi) / 2
+  } else {
+    -1
+  }
+  let vol = vol6 / 6.0
+  let is_wt = nt > 0 && boundary == 0 && non_manifold == 0 && degen == 0
+  let is_mf = nt > 0 && non_manifold == 0
+  TopologyStats::{
+    vert_count: active_v,
+    tri_count: nt,
+    edge_count: ne,
+    boundary_edges: boundary,
+    non_manifold_edges: non_manifold,
+    degenerate_tris: degen,
+    components: comps,
+    euler_chi: chi,
+    genus,
+    signed_volume: vol,
+    surface_area: area,
+    is_watertight: is_wt,
+    is_manifold: is_mf,
+    is_positive_volume: vol > 1e-12,
+  }
+}
+
+/// Named assembly part with preserved local pivot (matches Caliber rigid-prop / interactive sub-part rules).
+pub struct Part {
+  pub name : String
+  pub mesh : Mesh
+  pub pivot : Vec3
+  pub visible : Bool
+}
+
+pub fn part_new(name : String, mesh : Mesh) -> Part {
+  let b = mesh.bounds()
+  let pivot = if b.is_empty() { vec3_zero() } else { b.center() }
+  Part::{ name, mesh, pivot, visible: true }
+}
+
+pub fn part_with_pivot(name : String, mesh : Mesh, pivot : Vec3) -> Part {
+  Part::{ name, mesh, pivot, visible: true }
+}
+
+pub struct Scene {
+  pub parts : Array[Part]
+}
+
+pub fn scene_new() -> Scene {
+  Scene::{ parts: Array::with_capacity(8) }
+}
+
+pub fn Scene::add_part(self : Scene, part : Part) -> Unit {
+  for i in 0..<self.parts.length() {
+    if self.parts[i].name == part.name {
+      self.parts[i] = part
+      return
+    }
+  }
+  self.parts.push(part)
+}
+
+pub fn Scene::get_part(self : Scene, name : String) -> Option[Part] {
+  for i in 0..<self.parts.length() {
+    if self.parts[i].name == name {
+      return Some(self.parts[i])
+    }
+  }
+  None
+}
+
+pub fn Scene::bounds(self : Scene) -> Aabb {
+  let mut b = aabb_empty()
+  for i in 0..<self.parts.length() {
+    if self.parts[i].visible {
+      let pb = self.parts[i].mesh.bounds()
+      if !pb.is_empty() {
+        b = b.union(pb)
+      }
+    }
+  }
+  b
+}
+
+pub fn Scene::merged_mesh(self : Scene) -> Mesh {
+  let mut out = mesh_new()
+  let mut first = true
+  for i in 0..<self.parts.length() {
+    if self.parts[i].visible && self.parts[i].mesh.tri_count() > 0 {
+      if first {
+        out = self.parts[i].mesh.copy()
+        first = false
+      } else {
+        out = out.merge(self.parts[i].mesh)
+      }
+    }
+  }
+  out
+}

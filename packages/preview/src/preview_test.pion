@@ -1,0 +1,22 @@
+///| Tests for CPU studio rasterizer & compressed PNG encoder.
+
+import "geom"
+
+test "quad studio render produces compact valid PNG" {
+  let sc = geom::scene_new()
+  let steel = geom::material_pbr("steel", 0.55, 0.68, 0.85, 0.9, 0.25)
+  let b = match geom::op_bevel(geom::prim_box(4.0, 2.0, 0.5), geom::EdgeSelector::Vertical, 0.25, 2) {
+    Ok(m) => m
+    Err(e) => panic(e)
+  }
+  let cut = match geom::csg_cut(b, geom::prim_cyl(0.5, 1.0, 24), true) {
+    Ok(r) => r.mesh.with_material(steel)
+    Err(e) => panic(e)
+  }
+  sc.add_part(geom::part_new("flange", cut))
+  let png = render_scene_png(sc, ViewMode::Quad, 640, 480)
+  debug_assert(png.length() > 500, "png non-empty")
+  debug_assert(png.length() < 120000, "deflate compressed png should be compact")
+  // Verify PNG signature bytes: 137 80 78 71 13 10 26 10
+  debug_assert(png[0].to_int() == 137 && png[1].to_int() == 80 && png[2].to_int() == 78 && png[3].to_int() == 71, "valid PNG header")
+}

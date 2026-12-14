@@ -1,0 +1,26 @@
+# Tactical Hard-Surface Equipment Case (Multi-part: shelled chassis, ribbed lid, latches, carry handle)
+
+chassis = box(2.6, 1.8, 0.9)
+  | bevel(vertical, 0.18, segs=3)
+  | shell(0.12, open=top)
+  | mat("tactical_olive", color=(0.27, 0.32, 0.24), metallic=0.08, roughness=0.62)
+
+# Stepped protective lid with reinforcing top ribs resting flush on chassis
+_rib = box(2.1, 0.12, 0.07) | move(0, -0.52, 0.135) | pattern_linear(4, 0, 0.346, 0)
+lid = box(2.64, 1.84, 0.20)
+  | bevel(vertical, 0.18, segs=3)
+  | union(_rib)
+  | on(chassis)
+  | mat("tactical_olive", color=(0.27, 0.32, 0.24), metallic=0.08, roughness=0.62)
+
+# Dual front locking latches seated flush against lid front (-0.92) & stepped over chassis front (-0.90)
+_latch = box(0.28, 0.10, 0.42) | bevel(all, 0.025) | move(0, -0.97, 0.38)
+_latch_pad = box(0.24, 0.02, 0.24) | move(0, -0.91, 0.30)
+latch_left  = _latch | union(_latch_pad) | move(-0.72, 0, 0) | mat("dark_steel", color=(0.20, 0.22, 0.25), metallic=0.85, roughness=0.35)
+latch_right = _latch | union(_latch_pad) | move( 0.72, 0, 0) | mat("dark_steel", color=(0.20, 0.22, 0.25), metallic=0.85, roughness=0.35)
+
+# Front carry handle (U-bar built from extrude, seated flush on chassis front wall y = -0.90)
+handle = extrude([(-0.48, 0.0), (0.48, 0.0), (0.48, 0.26), (0.34, 0.26), (0.34, 0.12), (-0.34, 0.12), (-0.34, 0.26), (-0.48, 0.26)], 0.12)
+  | rot(0, 0, 180)
+  | move(0, -0.90, -0.05)
+  | mat("rubber_grip", color=(0.14, 0.15, 0.16), metallic=0.02, roughness=0.82)

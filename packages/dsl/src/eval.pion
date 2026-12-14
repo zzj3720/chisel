@@ -1,0 +1,859 @@
+///| Transactional Chisel-Pipe evaluator & persistent Scene Session (with checkpoints, undo, rollback).
+
+import "geom"
+import "inspect"
+
+pub enum Value {
+  VNum(Double)
+  VStr(String)
+  VTuple(Array[Value])
+  VList(Array[Value])
+  VMesh(geom::Mesh)
+  VUnit
+}
+
+fn val_clone(v : Value) -> Value {
+  match v {
+    VNum(x) => Value::VNum(x)
+    VStr(s) => Value::VStr(s)
+    VTuple(xs) => {
+      let out : Array[Value] = Array::with_capacity(xs.length())
+      for i in 0..<xs.length() { out.push(val_clone(xs[i])) }
+      Value::VTuple(out)
+    }
+    VList(xs) => {
+      let out : Array[Value] = Array::with_capacity(xs.length())
+      for i in 0..<xs.length() { out.push(val_clone(xs[i])) }
+      Value::VList(out)
+    }
+    VMesh(m) => Value::VMesh(m.copy())
+    VUnit => Value::VUnit
+  }
+}
+
+struct Snapshot {
+  vars : Map[String, Value]
+  part_order : Array[String]
+  part_hidden : Map[String, Bool]
+  part_pivots : Map[String, geom::Vec3]
+  approximate : Bool
+}
+
+pub struct Session {
+  mut vars : Map[String, Value]
+  mut part_order : Array[String]
+  mut part_hidden : Map[String, Bool]
+  mut part_pivots : Map[String, geom::Vec3]
+  mut approximate : Bool
+  undo_stack : Array[Snapshot]
+  checkpoints : Map[String, Snapshot]
+}
+
+pub struct EvalOutput {
+  pub ok : Bool
+  pub queries : Array[String]
+  pub parts_updated : Array[String]
+  pub approximate : Bool
+}
+
+pub fn session_new() -> Session {
+  Session::{
+    vars: Map::with_capacity(32),
+    part_order: [],
+    part_hidden: Map::with_capacity(16),
+    part_pivots: Map::with_capacity(16),
+    approximate: false,
+    undo_stack: [],
+    checkpoints: Map::with_capacity(8),
+  }
+}
+
+fn clone_snapshot(s : Session) -> Snapshot {
+  let nv : Map[String, Value] = Map::with_capacity(s.vars.length() + 4)
+  let ks = s.vars.keys()
+  for i in 0..<ks.length() {
+    let k = ks[i]
+    match s.vars.get(k) {
+      Some(v) => nv.set(k, val_clone(v))
+      None => ()
+    }
+  }
+  Snapshot::{
+    vars: nv,
+    part_order: s.part_order.copy(),
+    part_hidden: s.part_hidden.copy(),
+    part_pivots: s.part_pivots.copy(),
+    approximate: s.approximate,
+  }
+}
+
+fn restore_snapshot(s : Session, snap : Snapshot) -> Unit {
+  let nv : Map[String, Value] = Map::with_capacity(snap.vars.length() + 4)
+  let ks = snap.vars.keys()
+  for i in 0..<ks.length() {
+    let k = ks[i]
+    match snap.vars.get(k) {
+      Some(v) => nv.set(k, val_clone(v))
+      None => ()
+    }
+  }
+  s.vars = nv
+  s.part_order = snap.part_order.copy()
+  s.part_hidden = snap.part_hidden.copy()
+  s.part_pivots = snap.part_pivots.copy()
+  s.approximate = snap.approximate
+}
+
+pub fn Session::checkpoint(self : Session, name : String) -> Unit {
+  self.checkpoints.set(name, clone_snapshot(self))
+}
+
+pub fn Session::restore(self : Session, name : String) -> Result[Unit, String] {
+  match self.checkpoints.get(name) {
+    Some(snap) => {
+      self.undo_stack.push(clone_snapshot(self))
+      restore_snapshot(self, snap)
+      Ok(())
+    }
+    None => Err("unknown checkpoint `" + name + "`")
+  }
+}
+
+pub fn Session::undo(self : Session) -> Result[Unit, String] {
+  match self.undo_stack.pop() {
+    Some(snap) => {
+      restore_snapshot(self, snap)
+      Ok(())
+    }
+    None => Err("nothing to undo")
+  }
+}
+
+pub fn Session::reset(self : Session) -> Unit {
+  self.undo_stack.push(clone_snapshot(self))
+  self.vars = Map::with_capacity(32)
+  self.part_order = []
+  self.part_hidden = Map::with_capacity(16)
+  self.part_pivots = Map::with_capacity(16)
+  self.approximate = false
+}
+
+pub fn Session::is_approximate(self : Session) -> Bool {
+  self.approximate
+}
+
+pub fn Session::build_scene(self : Session) -> geom::Scene {
+  let sc = geom::scene_new()
+  for i in 0..<self.part_order.length() {
+    let name = self.part_order[i]
+    if self.part_hidden.get(name).unwrap_or(false) { continue }
+    match self.vars.get(name) {
+      Some(VMesh(m)) => {
+        let part = match self.part_pivots.get(name) {
+          Some(piv) => geom::part_with_pivot(name, m, piv)
+          None => geom::part_new(name, m)
+        }
+        sc.add_part(part)
+      }
+      _ => ()
+    }
+  }
+  sc
+}
+
+struct EvalArg {
+  name : String
+  v : Value
+}
+
+fn find_named(args : Array[EvalArg], key : String) -> Option[Value] {
+  for i in 0..<args.length() {
+    if args[i].name == key { return Some(args[i].v) }
+  }
+  None
+}
+
+fn pos_args(args : Array[EvalArg]) -> Array[Value] {
+  let out : Array[Value] = []
+  for i in 0..<args.length() {
+    if args[i].name == "" { out.push(args[i].v) }
+  }
+  out
+}
+
+fn as_num(v : Value, ctx : String) -> Result[Double, String] {
+  match v {
+    VNum(x) => Ok(x)
+    _ => Err(ctx + ": expected number")
+  }
+}
+
+fn as_str(v : Value, ctx : String) -> Result[String, String] {
+  match v {
+    VStr(s) => Ok(s)
+    _ => Err(ctx + ": expected string/identifier")
+  }
+}
+
+fn as_mesh(v : Value, ctx : String) -> Result[geom::Mesh, String] {
+  match v {
+    VMesh(m) => Ok(m)
+    _ => Err(ctx + ": expected mesh")
+  }
+}
+
+fn as_vec2(v : Value, ctx : String) -> Result[geom::Vec2, String] {
+  match v {
+    VTuple(xs) if xs.length() == 2 => {
+      let x = as_num(xs[0], ctx)?
+      let y = as_num(xs[1], ctx)?
+      Ok(geom::vec2(x, y))
+    }
+    VList(xs) if xs.length() == 2 => {
+      let x = as_num(xs[0], ctx)?
+      let y = as_num(xs[1], ctx)?
+      Ok(geom::vec2(x, y))
+    }
+    _ => Err(ctx + ": expected (x, y) 2D tuple")
+  }
+}
+
+fn as_vec3(v : Value, ctx : String) -> Result[geom::Vec3, String] {
+  match v {
+    VTuple(xs) if xs.length() == 3 => {
+      let x = as_num(xs[0], ctx)?
+      let y = as_num(xs[1], ctx)?
+      let z = as_num(xs[2], ctx)?
+      Ok(geom::vec3(x, y, z))
+    }
+    VList(xs) if xs.length() == 3 => {
+      let x = as_num(xs[0], ctx)?
+      let y = as_num(xs[1], ctx)?
+      let z = as_num(xs[2], ctx)?
+      Ok(geom::vec3(x, y, z))
+    }
+    _ => Err(ctx + ": expected (x, y, z) 3D tuple")
+  }
+}
+
+fn parse_axis_str(s : String) -> Result[Int, String] {
+  if s == "x" || s == "X" { Ok(0) }
+  else if s == "y" || s == "Y" { Ok(1) }
+  else if s == "z" || s == "Z" { Ok(2) }
+  else { Err("unknown axis `" + s + "` (expected x, y, or z)") }
+}
+
+fn eval_call_args(
+  sess : Session,
+  raw : Array[CallArg],
+  strict : Bool,
+  queries : Array[String],
+  pending_pivot : Array[Option[geom::Vec3]],
+) -> Result[Array[EvalArg], String] {
+  let out : Array[EvalArg] = Array::with_capacity(raw.length())
+  for i in 0..<raw.length() {
+    let v = eval_expr(sess, raw[i].expr, strict, queries, pending_pivot)?
+    out.push(EvalArg::{ name: raw[i].name, v })
+  }
+  Ok(out)
+}
+
+fn apply_pipe_op(
+  sess : Session,
+  target : geom::Mesh,
+  op : String,
+  args : Array[EvalArg],
+  strict : Bool,
+  pending_pivot : Array[Option[geom::Vec3]],
+) -> Result[geom::Mesh, String] {
+  let pos = pos_args(args)
+  if op == "move" || op == "translate" {
+    let (x, y, z) = if pos.length() == 1 {
+      let v = as_vec3(pos[0], "move")?
+      (v.x, v.y, v.z)
+    } else if pos.length() == 3 {
+      (as_num(pos[0], "move.x")?, as_num(pos[1], "move.y")?, as_num(pos[2], "move.z")?)
+    } else {
+      let x = match find_named(args, "x") { Some(v) => as_num(v, "move.x")?, None => 0.0 }
+      let y = match find_named(args, "y") { Some(v) => as_num(v, "move.y")?, None => 0.0 }
+      let z = match find_named(args, "z") { Some(v) => as_num(v, "move.z")?, None => 0.0 }
+      (x, y, z)
+    }
+    return Ok(geom::op_move(target, x, y, z))
+  }
+  if op == "rot" || op == "rotate" {
+    let (rx, ry, rz) = if pos.length() == 3 {
+      (as_num(pos[0], "rot.x")?, as_num(pos[1], "rot.y")?, as_num(pos[2], "rot.z")?)
+    } else if pos.length() == 1 {
+      (0.0, 0.0, as_num(pos[0], "rot.z")?)
+    } else {
+      let rx = match find_named(args, "x") { Some(v) => as_num(v, "rot.x")?, None => 0.0 }
+      let ry = match find_named(args, "y") { Some(v) => as_num(v, "rot.y")?, None => 0.0 }
+      let rz = match find_named(args, "z") { Some(v) => as_num(v, "rot.z")?, None => 0.0 }
+      (rx, ry, rz)
+    }
+    return Ok(geom::op_rot(target, rx, ry, rz))
+  }
+  if op == "scale" {
+    if pos.length() == 1 {
+      let s = as_num(pos[0], "scale")?
+      return Ok(geom::op_scale(target, s, s, s))
+    } else if pos.length() == 3 {
+      return Ok(geom::op_scale(
+        target,
+        as_num(pos[0], "scale.x")?,
+        as_num(pos[1], "scale.y")?,
+        as_num(pos[2], "scale.z")?,
+      ))
+    }
+    return Err("scale expects (s) or (sx, sy, sz)")
+  }
+  if op == "mirror" {
+    let ax_s = if pos.length() >= 1 { as_str(pos[0], "mirror")? } else { "x" }
+    let ax = parse_axis_str(ax_s)?
+    return Ok(geom::op_mirror(target, ax))
+  }
+  if op == "center" {
+    return Ok(geom::op_center(target))
+  }
+  if op == "on" {
+    if pos.length() < 1 { return Err("on(base, gap=0) requires a base mesh") }
+    let base = as_mesh(pos[0], "on.base")?
+    let gap = match find_named(args, "gap") {
+      Some(v) => as_num(v, "on.gap")?
+      None => if pos.length() >= 2 { as_num(pos[1], "on.gap")? } else { 0.0 }
+    }
+    return Ok(geom::op_on(target, base, gap))
+  }
+  if op == "align" {
+    if pos.length() < 3 { return Err("align(axis, min|center|max, value) requires 3 args") }
+    let ax = parse_axis_str(as_str(pos[0], "align.axis")?)?
+    let mode_s = as_str(pos[1], "align.mode")?
+    let mode = if mode_s == "min" {
+      geom::AlignMode::AlignMin
+    } else if mode_s == "center" {
+      geom::AlignMode::AlignCenter
+    } else if mode_s == "max" {
+      geom::AlignMode::AlignMax
+    } else {
+      return Err("align mode must be min, center, or max")
+    }
+    let v = as_num(pos[2], "align.value")?
+    return Ok(geom::op_align(target, ax, mode, v))
+  }
+  if op == "union" || op == "add" || op == "cut" || op == "sub" || op == "intersect" {
+    if pos.length() < 1 { return Err(op + " requires a tool mesh") }
+    let tool = as_mesh(pos[0], op)?
+    let bool_op = if op == "union" || op == "add" {
+      geom::BoolOp::Union
+    } else if op == "cut" || op == "sub" {
+      geom::BoolOp::Cut
+    } else {
+      geom::BoolOp::Intersect
+    }
+    // Support batch `at=[(x,y,z), ...]`!
+    match find_named(args, "at") {
+      Some(VList(pts)) => {
+        let mut cur = target
+        for i in 0..<pts.length() {
+          let p = as_vec3(pts[i], op + ".at")?
+          let moved = geom::op_move(tool, p.x, p.y, p.z)
+          let r = geom::csg_bool(cur, moved, bool_op, strict)?
+          if r.approximate { sess.approximate = true }
+          cur = r.mesh
+        }
+        return Ok(cur)
+      }
+      Some(VTuple(ts)) if ts.length() == 3 => {
+        let p = as_vec3(Value::VTuple(ts), op + ".at")?
+        let moved = geom::op_move(tool, p.x, p.y, p.z)
+        let r = geom::csg_bool(target, moved, bool_op, strict)?
+        if r.approximate { sess.approximate = true }
+        return Ok(r.mesh)
+      }
+      Some(_) => return Err(op + ".at must be a 3D tuple or list of 3D tuples")
+      None => {
+        let r = geom::csg_bool(target, tool, bool_op, strict)?
+        if r.approximate { sess.approximate = true }
+        return Ok(r.mesh)
+      }
+    }
+  }
+  if op == "bevel" {
+    let mut sel = geom::EdgeSelector::All
+    let mut width = 0.05
+    let mut segs = 1
+    if pos.length() == 1 {
+      width = as_num(pos[0], "bevel.width")?
+    } else if pos.length() >= 2 {
+      match pos[0] {
+        VStr(s) => {
+          sel = match geom::parse_edge_selector(s) {
+            Some(es) => es
+            None => return Err("unknown edge selector `" + s + "`")
+          }
+          width = as_num(pos[1], "bevel.width")?
+          if pos.length() >= 3 { segs = as_num(pos[2], "bevel.segs")?.to_int() }
+        }
+        VNum(w) => {
+          width = w
+          segs = as_num(pos[1], "bevel.segs")?.to_int()
+        }
+        _ => return Err("bevel expects (width) or (selector, width, segs=1)")
+      }
+    }
+    match find_named(args, "segs") {
+      Some(v) => segs = as_num(v, "bevel.segs")?.to_int()
+      None => ()
+    }
+    match find_named(args, "segments") {
+      Some(v) => segs = as_num(v, "bevel.segments")?.to_int()
+      None => ()
+    }
+    return geom::op_bevel(target, sel, width, segs)
+  }
+  if op == "shell" {
+    if pos.length() < 1 { return Err("shell(thickness, open=top) requires thickness") }
+    let thick = as_num(pos[0], "shell.thickness")?
+    let mut open_sel = geom::FaceSelector::TopFace
+    match find_named(args, "open") {
+      Some(v) => {
+        let s = as_str(v, "shell.open")?
+        open_sel = match geom::parse_face_selector(s) {
+          Some(fs) => fs
+          None => return Err("unknown face selector `" + s + "`")
+        }
+      }
+      None => {
+        if pos.length() >= 2 {
+          let s = as_str(pos[1], "shell.open")?
+          open_sel = match geom::parse_face_selector(s) {
+            Some(fs) => fs
+            None => return Err("unknown face selector `" + s + "`")
+          }
+        }
+      }
+    }
+    return geom::op_shell(target, thick, open_sel)
+  }
+  if op == "pattern_linear" {
+    if pos.length() < 4 { return Err("pattern_linear(count, dx, dy, dz) requires 4 args") }
+    let cnt = as_num(pos[0], "pattern_linear.count")?.to_int()
+    let dx = as_num(pos[1], "pattern_linear.dx")?
+    let dy = as_num(pos[2], "pattern_linear.dy")?
+    let dz = as_num(pos[3], "pattern_linear.dz")?
+    return Ok(geom::op_pattern_linear(target, cnt, dx, dy, dz))
+  }
+  if op == "pattern_radial" {
+    if pos.length() < 1 { return Err("pattern_radial(count, radius=0, start=0) requires count") }
+    let cnt = as_num(pos[0], "pattern_radial.count")?.to_int()
+    let rad = match find_named(args, "radius") {
+      Some(v) => as_num(v, "pattern_radial.radius")?
+      None => if pos.length() >= 2 { as_num(pos[1], "pattern_radial.radius")? } else { 0.0 }
+    }
+    let start_deg = match find_named(args, "start") {
+      Some(v) => as_num(v, "pattern_radial.start")?
+      None => if pos.length() >= 3 { as_num(pos[2], "pattern_radial.start")? } else { 0.0 }
+    }
+    return Ok(geom::op_pattern_radial(target, cnt, rad, start_deg))
+  }
+  if op == "mat" || op == "material" {
+    let name = if pos.length() >= 1 { as_str(pos[0], "mat.name")? } else { "custom" }
+    let color = match find_named(args, "color") {
+      Some(v) => as_vec3(v, "mat.color")?
+      None => geom::vec3(0.72, 0.74, 0.77)
+    }
+    let metallic = match find_named(args, "metallic") {
+      Some(v) => as_num(v, "mat.metallic")?
+      None => 0.1
+    }
+    let roughness = match find_named(args, "roughness") {
+      Some(v) => as_num(v, "mat.roughness")?
+      None => 0.55
+    }
+    let emissive = match find_named(args, "emissive") {
+      Some(v) => as_vec3(v, "mat.emissive")?
+      None => geom::vec3_zero()
+    }
+    let m = geom::material_emissive(
+      name,
+      color.x, color.y, color.z,
+      metallic, roughness,
+      emissive.x, emissive.y, emissive.z,
+    )
+    return Ok(target.with_material(m))
+  }
+  if op == "pivot" {
+    let p = if pos.length() == 1 {
+      as_vec3(pos[0], "pivot")?
+    } else if pos.length() == 3 {
+      geom::vec3(as_num(pos[0], "pivot.x")?, as_num(pos[1], "pivot.y")?, as_num(pos[2], "pivot.z")?)
+    } else {
+      return Err("pivot expects (x, y, z) or ((x, y, z))")
+    }
+    if pending_pivot.length() > 0 { pending_pivot[0] = Some(p) }
+    return Ok(target)
+  }
+  if op == "merge" {
+    if pos.length() < 1 { return Err("merge requires a mesh") }
+    let other = as_mesh(pos[0], "merge")?
+    return Ok(target.merge(other))
+  }
+  Err("unknown pipe operation `" + op + "`")
+}
+
+fn eval_builtin_call(
+  sess : Session,
+  name : String,
+  args : Array[EvalArg],
+  queries : Array[String],
+) -> Result[Value, String] {
+  let pos = pos_args(args)
+  if name == "box" {
+    if pos.length() == 1 {
+      let s = as_num(pos[0], "box")?
+      return Ok(Value::VMesh(geom::prim_box(s, s, s)))
+    }
+    if pos.length() == 3 {
+      return Ok(Value::VMesh(geom::prim_box(
+        as_num(pos[0], "box.w")?,
+        as_num(pos[1], "box.d")?,
+        as_num(pos[2], "box.h")?,
+      )))
+    }
+    return Err("box expects (s) or (w, d, h)")
+  }
+  if name == "cyl" || name == "cylinder" {
+    let segs = match find_named(args, "segs") {
+      Some(v) => as_num(v, "cyl.segs")?.to_int()
+      None => 32
+    }
+    if pos.length() == 2 {
+      return Ok(Value::VMesh(geom::prim_cyl(as_num(pos[0], "cyl.r")?, as_num(pos[1], "cyl.h")?, segs)))
+    }
+    if pos.length() == 3 {
+      let r1 = as_num(pos[0], "cyl.r1")?
+      let r2 = as_num(pos[1], "cyl.r2")?
+      let h = as_num(pos[2], "cyl.h")?
+      return Ok(Value::VMesh(geom::prim_cyl_r(r1, r2, h, segs)))
+    }
+    return Err("cyl expects (r, h, segs=32) or (r_bot, r_top, h, segs=32)")
+  }
+  if name == "cone" {
+    if pos.length() < 2 { return Err("cone expects (r, h, segs=32)") }
+    let segs = match find_named(args, "segs") {
+      Some(v) => as_num(v, "cone.segs")?.to_int()
+      None => if pos.length() >= 3 { as_num(pos[2], "cone.segs")?.to_int() } else { 32 }
+    }
+    return Ok(Value::VMesh(geom::prim_cone(as_num(pos[0], "cone.r")?, as_num(pos[1], "cone.h")?, segs)))
+  }
+  if name == "sphere" {
+    if pos.length() < 1 { return Err("sphere expects (r, segs=32, rings=20)") }
+    let segs = match find_named(args, "segs") {
+      Some(v) => as_num(v, "sphere.segs")?.to_int()
+      None => if pos.length() >= 2 { as_num(pos[1], "sphere.segs")?.to_int() } else { 32 }
+    }
+    let rings = match find_named(args, "rings") {
+      Some(v) => as_num(v, "sphere.rings")?.to_int()
+      None => if pos.length() >= 3 { as_num(pos[2], "sphere.rings")?.to_int() } else { 20 }
+    }
+    return Ok(Value::VMesh(geom::prim_sphere(as_num(pos[0], "sphere.r")?, segs, rings)))
+  }
+  if name == "torus" {
+    if pos.length() < 2 { return Err("torus expects (major_r, minor_r, segs=32, tube_segs=16)") }
+    let maj_s = match find_named(args, "segs") {
+      Some(v) => as_num(v, "torus.segs")?.to_int()
+      None => 32
+    }
+    let min_s = match find_named(args, "tube_segs") {
+      Some(v) => as_num(v, "torus.tube_segs")?.to_int()
+      None => 16
+    }
+    return Ok(Value::VMesh(geom::prim_torus(
+      as_num(pos[0], "torus.major_r")?,
+      as_num(pos[1], "torus.minor_r")?,
+      maj_s,
+      min_s,
+    )))
+  }
+  if name == "prism" {
+    if pos.length() < 3 { return Err("prism expects (sides, r, h)") }
+    return Ok(Value::VMesh(geom::prim_prism(
+      as_num(pos[0], "prism.sides")?.to_int(),
+      as_num(pos[1], "prism.r")?,
+      as_num(pos[2], "prism.h")?,
+    )))
+  }
+  if name == "extrude" {
+    if pos.length() < 2 { return Err("extrude expects ([(x,y), ...], h)") }
+    let pts : Array[geom::Vec2] = match pos[0] {
+      VList(items) => {
+        let arr : Array[geom::Vec2] = Array::with_capacity(items.length())
+        for i in 0..<items.length() { arr.push(as_vec2(items[i], "extrude.pts")?) }
+        arr
+      }
+      _ => return Err("extrude first argument must be a list of (x, y) points")
+    }
+    let h = as_num(pos[1], "extrude.h")?
+    return Ok(Value::VMesh(geom::prim_extrude(pts, h)))
+  }
+  if name == "revolve" {
+    if pos.length() < 1 { return Err("revolve expects ([(r,z), ...], segs=32)") }
+    let pts : Array[geom::Vec2] = match pos[0] {
+      VList(items) => {
+        let arr : Array[geom::Vec2] = Array::with_capacity(items.length())
+        for i in 0..<items.length() { arr.push(as_vec2(items[i], "revolve.pts")?) }
+        arr
+      }
+      _ => return Err("revolve first argument must be a list of (r, z) points")
+    }
+    let segs = match find_named(args, "segs") {
+      Some(v) => as_num(v, "revolve.segs")?.to_int()
+      None => if pos.length() >= 2 { as_num(pos[1], "revolve.segs")?.to_int() } else { 32 }
+    }
+    return Ok(Value::VMesh(geom::prim_revolve(pts, segs)))
+  }
+  // Scene visibility / pivot management
+  if name == "hide" {
+    if pos.length() >= 1 {
+      let pname = as_str(pos[0], "hide")?
+      sess.part_hidden.set(pname, true)
+    }
+    return Ok(Value::VUnit)
+  }
+  if name == "show" {
+    if pos.length() >= 1 {
+      let pname = as_str(pos[0], "show")?
+      sess.part_hidden.set(pname, false)
+    }
+    return Ok(Value::VUnit)
+  }
+  if name == "delete" {
+    if pos.length() >= 1 {
+      let pname = as_str(pos[0], "delete")?
+      sess.vars.remove(pname)
+      sess.part_hidden.set(pname, true)
+    }
+    return Ok(Value::VUnit)
+  }
+  // Geometry queries
+  if name == "clearance" {
+    if pos.length() < 2 { return Err("clearance(a, b) requires 2 meshes") }
+    let ma = as_mesh(pos[0], "clearance.a")?
+    let mb = as_mesh(pos[1], "clearance.b")?
+    let c = inspect::clearance_3d(ma, mb)
+    queries.push("{\"query\":\"clearance\",\"value\":" + inspect::fmt_num(c) + "}")
+    return Ok(Value::VNum(c))
+  }
+  if name == "section" {
+    if pos.length() < 2 { return Err("section(part, z) requires 2 args") }
+    let m = as_mesh(pos[0], "section.part")?
+    let z = as_num(pos[1], "section.z")?
+    let (segs, area) = inspect::section_area_z(m, z)
+    queries.push("{\"query\":\"section\",\"z\":" + inspect::fmt_num(z) +
+      ",\"segments\":" + segs.to_string() + ",\"area\":" + inspect::fmt_num(area) + "}")
+    return Ok(Value::VNum(area))
+  }
+  if name == "volume" {
+    if pos.length() < 1 { return Err("volume(part) requires a mesh") }
+    let m = as_mesh(pos[0], "volume")?
+    let v = m.signed_volume()
+    queries.push("{\"query\":\"volume\",\"value\":" + inspect::fmt_num(v) + "}")
+    return Ok(Value::VNum(v))
+  }
+  if name == "bounds" {
+    if pos.length() < 1 { return Err("bounds(part) requires a mesh") }
+    let m = as_mesh(pos[0], "bounds")?
+    let b = m.bounds()
+    let sz = b.size()
+    queries.push("{\"query\":\"bounds\",\"min\":[" +
+      inspect::fmt_num(b.min_x) + "," + inspect::fmt_num(b.min_y) + "," + inspect::fmt_num(b.min_z) +
+      "],\"max\":[" +
+      inspect::fmt_num(b.max_x) + "," + inspect::fmt_num(b.max_y) + "," + inspect::fmt_num(b.max_z) +
+      "],\"size\":[" +
+      inspect::fmt_num(sz.x) + "," + inspect::fmt_num(sz.y) + "," + inspect::fmt_num(sz.z) + "]}")
+    return Ok(Value::VUnit)
+  }
+  if name == "inspect" {
+    let sc = sess.build_scene()
+    let audit = inspect::audit_scene(sc, 0.02)
+    queries.push(inspect::scene_audit_to_json(audit))
+    return Ok(Value::VUnit)
+  }
+  // Math helpers
+  if name == "sin" && pos.length() == 1 { return Ok(Value::VNum(math_sin(as_num(pos[0], "sin")? * geom::DEG2RAD))) }
+  if name == "cos" && pos.length() == 1 { return Ok(Value::VNum(math_cos(as_num(pos[0], "cos")? * geom::DEG2RAD))) }
+  if name == "sqrt" && pos.length() == 1 { return Ok(Value::VNum(math_sqrt(as_num(pos[0], "sqrt")?))) }
+  if name == "abs" && pos.length() == 1 { return Ok(Value::VNum(math_abs(as_num(pos[0], "abs")?))) }
+  Err("unknown function `" + name + "`")
+}
+
+fn eval_expr(
+  sess : Session,
+  expr : Expr,
+  strict : Bool,
+  queries : Array[String],
+  pending_pivot : Array[Option[geom::Vec3]],
+) -> Result[Value, String] {
+  match expr {
+    ENum(x) => Ok(Value::VNum(x))
+    EStr(s) => Ok(Value::VStr(s))
+    EIdent(id) => {
+      if id == "pi" || id == "PI" {
+        return Ok(Value::VNum(geom::PI))
+      }
+      match sess.vars.get(id) {
+        Some(v) => Ok(val_clone(v))
+        // Bare semantic keywords (vertical, top_rim, all, x, y, z, min, center, max, top, bottom, etc.)
+        None => Ok(Value::VStr(id))
+      }
+    }
+    ETuple(xs) => {
+      let out : Array[Value] = Array::with_capacity(xs.length())
+      for i in 0..<xs.length() {
+        out.push(eval_expr(sess, xs[i], strict, queries, pending_pivot)?)
+      }
+      Ok(Value::VTuple(out))
+    }
+    EList(xs) => {
+      let out : Array[Value] = Array::with_capacity(xs.length())
+      for i in 0..<xs.length() {
+        out.push(eval_expr(sess, xs[i], strict, queries, pending_pivot)?)
+      }
+      Ok(Value::VList(out))
+    }
+    ENeg(inner) => {
+      let v = as_num(eval_expr(sess, inner, strict, queries, pending_pivot)?, "unary -")?
+      Ok(Value::VNum(-v))
+    }
+    EBin(op, l, r) => {
+      let lv = as_num(eval_expr(sess, l, strict, queries, pending_pivot)?, op)?
+      let rv = as_num(eval_expr(sess, r, strict, queries, pending_pivot)?, op)?
+      if op == "+" { Ok(Value::VNum(lv + rv)) }
+      else if op == "-" { Ok(Value::VNum(lv - rv)) }
+      else if op == "*" { Ok(Value::VNum(lv * rv)) }
+      else if op == "/" {
+        if math_abs(rv) < 1e-15 { Err("division by zero") } else { Ok(Value::VNum(lv / rv)) }
+      } else {
+        Err("unknown binary operator `" + op + "`")
+      }
+    }
+    ECall(name, raw_args) => {
+      let args = eval_call_args(sess, raw_args, strict, queries, pending_pivot)?
+      eval_builtin_call(sess, name, args, queries)
+    }
+    EPipe(lhs_e, op, raw_args) => {
+      let lhs_v = eval_expr(sess, lhs_e, strict, queries, pending_pivot)?
+      let target = as_mesh(lhs_v, "pipe `" + op + "`")?
+      let args = eval_call_args(sess, raw_args, strict, queries, pending_pivot)?
+      let next = apply_pipe_op(sess, target, op, args, strict, pending_pivot)?
+      Ok(Value::VMesh(next))
+    }
+  }
+}
+
+fn register_part_name(sess : Session, name : String) -> Unit {
+  for i in 0..<sess.part_order.length() {
+    if sess.part_order[i] == name { return }
+  }
+  sess.part_order.push(name)
+}
+
+/// Evaluate Chisel-Pipe script transactionally.
+/// On any error (including strict non-watertight boolean), rolls back session state completely!
+pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[EvalOutput, String] {
+  let stmts = parse(src)?
+  let before = clone_snapshot(self)
+  let queries : Array[String] = []
+  let updated : Array[String] = []
+  for i in 0..<stmts.length() {
+    let pending_pivot : Array[Option[geom::Vec3]] = [None]
+    let step_res : Result[Unit, String] = match stmts[i] {
+      SAssign(name, expr) => {
+        match eval_expr(self, expr, strict, queries, pending_pivot) {
+          Ok(v) => {
+            self.vars.set(name, v)
+            match v {
+              VMesh(_) => {
+                // Names starting with `_` are private helper geometry, excluded from exported scene parts
+                if !name.starts_with("_") {
+                  register_part_name(self, name)
+                  self.part_hidden.set(name, false)
+                  match pending_pivot[0] {
+                    Some(piv) => self.part_pivots.set(name, piv)
+                    None => ()
+                  }
+                  updated.push(name)
+                }
+              }
+              _ => ()
+            }
+            Ok(())
+          }
+          Err(e) => Err(e)
+        }
+      }
+      SExpr(expr) => {
+        match eval_expr(self, expr, strict, queries, pending_pivot) {
+          Ok(VMesh(m)) => {
+            self.vars.set("part", Value::VMesh(m))
+            register_part_name(self, "part")
+            self.part_hidden.set("part", false)
+            match pending_pivot[0] {
+              Some(piv) => self.part_pivots.set("part", piv)
+              None => ()
+            }
+            updated.push("part")
+            Ok(())
+          }
+          Ok(_) => Ok(())
+          Err(e) => Err(e)
+        }
+      }
+    }
+    match step_res {
+      Ok(_) => ()
+      Err(e) => {
+        restore_snapshot(self, before)
+        return Err(e)
+      }
+    }
+  }
+  self.undo_stack.push(before)
+  Ok(EvalOutput::{ ok: true, queries, parts_updated: updated, approximate: self.approximate })
+}
+
+pub fn dsl_spec_text() -> String {
+  #|# Chisel-Pipe DSL Reference (Pure Pion 3D Modeling Engine)
+  #|
+  #|Coordinates: Z-up modeling (auto-converted to right-handed glTF 2.0 / Caliber Y-up on .glb export).
+  #|Parts: `name = <mesh_expr>` adds/updates a named assembly part; prefix `_tmp = ...` for hidden helper tools.
+  #|
+  #|## Primitives
+  #|  box(w, d, h) | box(s)
+  #|  cyl(r, h, segs=32) | cyl(r_bot, r_top, h, segs=32)
+  #|  cone(r, h, segs=32)
+  #|  sphere(r, segs=32, rings=20)
+  #|  torus(major_r, minor_r, segs=32, tube_segs=16)
+  #|  prism(sides, r, h)
+  #|  extrude([(x,y), ...], h)       # arbitrary concave/convex 2D polygon
+  #|  revolve([(r,z), ...], segs=32) # 2D (radius, z) lathe profile
+  #|
+  #|## Pipe Operations (`expr | op(...)`)
+  #|  | move(x, y, z)  | rot(rx, ry, rz)  | scale(s | sx, sy, sz)  | mirror(x|y|z)  | center()
+  #|  | on(base, gap=0)                     # stack flush on top of base (+Z)
+  #|  | align(x|y|z, min|center|max, val)   # align bounding edge
+  #|  | union(tool, at=[...])               # strict manifold CSG union
+  #|  | cut(tool, at=[...])                 # strict manifold CSG difference (batch `at=[...]` supported)
+  #|  | intersect(tool)                     # strict manifold CSG intersection
+  #|  | bevel(selector, width, segs=1)      # selectors: all, vertical, horizontal, top_rim, bottom_rim, outer_rim, inner_rim
+  #|  | shell(thickness, open=top)          # open: top, bottom, front, back, left, right, none
+  #|  | pattern_linear(count, dx, dy, dz)
+  #|  | pattern_radial(count, radius=0, start=0)
+  #|  | mat(name, color=(r,g,b), metallic=0.1, roughness=0.55, emissive=(0,0,0))
+  #|  | pivot(x, y, z)                      # explicit local glTF node pivot for animation/rigging
+  #|
+  #|## Queries & Scene Controls
+  #|  clearance(a, b) | section(part, z) | volume(part) | bounds(part) | inspect()
+  #|  hide("name") | show("name") | delete("name")
+}

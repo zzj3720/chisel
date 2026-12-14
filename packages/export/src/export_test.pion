@@ -1,0 +1,55 @@
+///| Tests for export: GLB header/chunk compliance, OBJ, STL, and 3D convex hull colliders.
+
+import "geom"
+
+fn read_u32_le(b : Bytes, off : Int) -> Int {
+  b[off].to_int() |
+  (b[off + 1].to_int() << 8) |
+  (b[off + 2].to_int() << 16) |
+  (b[off + 3].to_int() << 24)
+}
+
+test "glb export produces valid 4-byte aligned glTF 2.0 binary with multi-part nodes" {
+  let sc = geom::scene_new()
+  let steel = geom::material_pbr("steel", 0.55, 0.68, 0.82, 0.9, 0.25)
+  let brass = geom::material_pbr("brass", 0.85, 0.68, 0.28, 0.88, 0.3)
+  let base = geom::prim_box(4.0, 2.0, 0.5).with_material(steel)
+  let knob = geom::op_on(geom::prim_cyl(0.4, 0.3, 24), base, 0.0).with_material(brass)
+  sc.add_part(geom::part_new("base", base))
+  sc.add_part(geom::part_new("knob", knob))
+  let glb = export_scene_glb(sc, true, 35.0, false)
+  debug_assert(glb.length() > 100, "glb non-empty")
+  debug_assert((glb.length() & 3) == 0, "glb total length 4-byte aligned")
+  // Magic = "glTF" (0x46546C67), version = 2, length = glb.length()
+  debug_assert(read_u32_le(glb, 0) == 0x46546C67, "glb magic")
+  debug_assert(read_u32_le(glb, 4) == 2, "glb version 2")
+  debug_assert(read_u32_le(glb, 8) == glb.length(), "glb total length matches header")
+  let json_len = read_u32_le(glb, 12)
+  debug_assert(read_u32_le(glb, 16) == 0x4E4F534A, "JSON chunk type")
+  let json_str = glb.slice(20, 20 + json_len).to_string()
+  debug_assert(json_str.contains("\"base\""), "contains base node")
+  debug_assert(json_str.contains("\"knob\""), "contains knob node")
+  debug_assert(json_str.contains("\"steel\""), "contains steel material")
+  debug_assert(json_str.contains("\"brass\""), "contains brass material")
+  debug_assert(json_str.contains("\"TEXCOORD_0\""), "contains UVs")
+  let bin_hdr = 20 + json_len
+  debug_assert(read_u32_le(glb, bin_hdr + 4) == 0x004E4942, "BIN chunk type")
+  let bin_len = read_u32_le(glb, bin_hdr)
+  debug_assert(bin_hdr + 8 + bin_len == glb.length(), "BIN chunk reaches EOF cleanly")
+}
+
+test "obj, binary stl, and convex hull collider exports" {
+  let sc = geom::scene_new()
+  let b = geom::prim_box(2.0, 2.0, 2.0)
+  sc.add_part(geom::part_new("cube", b))
+  let obj = export_scene_obj(sc, true)
+  debug_assert(obj.contains("o cube"), "obj has object name")
+  debug_assert(obj.contains("vn "), "obj has normals")
+  let stl = export_mesh_stl_binary(b, false)
+  debug_assert(stl.length() == 84 + 12 * 50, "binary stl exact size for 12 tris")
+  debug_assert(read_u32_le(stl, 80) == 12, "stl triangle count=12")
+  let hull = compute_convex_hull_points(b, true)
+  debug_assert(hull.length() == 8, "cube convex hull has 8 vertices")
+  let col_json = export_colliders_json(sc, true)
+  debug_assert(col_json.contains("\"Y_UP\""), "collider json Y_UP")
+}

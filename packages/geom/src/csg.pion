@@ -1,0 +1,1295 @@
+///| BVH-localized exact manifold CSG booleans (union, cut, intersect) with:
+///| - Unified canonical vertex welding pool (zero T-junction seams)
+///| - Non-coplanar & coplanar triangle-triangle intersection
+///| - Edge-split propagation to adjacent unsplit triangles
+///| - Planar straight-line graph (PSLG) subdivision + hole-bridge connection
+///| - DCEL minimal face extraction + pinch-safe ear-clipping triangulation
+///| - Exact Van Oosterom-Strackee solid-angle winding-number classification
+///| - Strict watertight manifold validation & transactional error reporting
+
+pub enum BoolOp {
+  Union
+  Cut
+  Intersect
+}
+
+pub struct CsgResult {
+  pub mesh : Mesh
+  pub stats : TopologyStats
+  pub approximate : Bool
+}
+
+struct VertPool {
+  vx : Array[Double]
+  vy : Array[Double]
+  vz : Array[Double]
+  grid : Map[(Int, Int, Int), Array[Int]]
+  eps : Double
+  eps_sq : Double
+  inv_cell : Double
+}
+
+fn vp_new(eps : Double) -> VertPool {
+  let cell = eps * 4.0
+  VertPool::{
+    vx: Array::with_capacity(256),
+    vy: Array::with_capacity(256),
+    vz: Array::with_capacity(256),
+    grid: Map::with_capacity(256),
+    eps,
+    eps_sq: eps * eps,
+    inv_cell: 1.0 / cell,
+  }
+}
+
+fn vp_get(self : VertPool, id : Int) -> Vec3 {
+  Vec3::{ x: self.vx[id], y: self.vy[id], z: self.vz[id] }
+}
+
+fn vp_intern(self : VertPool, p : Vec3) -> Int {
+  let gx = math_floor(p.x * self.inv_cell).to_int()
+  let gy = math_floor(p.y * self.inv_cell).to_int()
+  let gz = math_floor(p.z * self.inv_cell).to_int()
+  for dx in -1..=1 {
+    for dy in -1..=1 {
+      for dz in -1..=1 {
+        match self.grid.get((gx + dx, gy + dy, gz + dz)) {
+          Some(bucket) => {
+            for k in 0..<bucket.length() {
+              let vid = bucket[k]
+              let ox = self.vx[vid] - p.x
+              let oy = self.vy[vid] - p.y
+              let oz = self.vz[vid] - p.z
+              if ox * ox + oy * oy + oz * oz <= self.eps_sq {
+                return vid
+              }
+            }
+          }
+          None => ()
+        }
+      }
+    }
+  }
+  let nid = self.vx.length()
+  self.vx.push(p.x)
+  self.vy.push(p.y)
+  self.vz.push(p.z)
+  let key = (gx, gy, gz)
+  match self.grid.get(key) {
+    Some(bucket) => bucket.push(nid)
+    None => {
+      let b : Array[Int] = [nid]
+      self.grid.set(key, b)
+    }
+  }
+  nid
+}
+
+/// Dominant axis index of vector n (0=X, 1=Y, 2=Z).
+fn dom_axis(n : Vec3) -> Int {
+  let ax = math_abs(n.x)
+  let ay = math_abs(n.y)
+  let az = math_abs(n.z)
+  if ax >= ay && ax >= az {
+    0
+  } else if ay >= az {
+    1
+  } else {
+    2
+  }
+}
+
+/// Project 3D point onto 2D by dropping `axis`, flipping X if `flip` is true so triangle is CCW.
+fn proj2d(p : Vec3, axis : Int, flip : Bool) -> Vec2 {
+  let raw = if axis == 0 {
+    Vec2::{ x: p.y, y: p.z }
+  } else if axis == 1 {
+    Vec2::{ x: p.z, y: p.x }
+  } else {
+    Vec2::{ x: p.x, y: p.y }
+  }
+  if flip {
+    Vec2::{ x: -raw.x, y: raw.y }
+  } else {
+    raw
+  }
+}
+
+/// Unproject 2D point back to exact 3D point on triangle (a, b, c) via 2D barycentric coords.
+fn lift_to_tri(
+  p2 : Vec2,
+  a2 : Vec2,
+  b2 : Vec2,
+  c2 : Vec2,
+  a3 : Vec3,
+  b3 : Vec3,
+  c3 : Vec3,
+) -> Vec3 {
+  let denom = orient2d(a2, b2, c2)
+  if math_abs(denom) < 1e-18 {
+    return a3
+  }
+  let w0 = orient2d(b2, c2, p2) / denom
+  let w1 = orient2d(c2, a2, p2) / denom
+  let w2 = 1.0 - w0 - w1
+  Vec3::{
+    x: a3.x * w0 + b3.x * w1 + c3.x * w2,
+    y: a3.y * w0 + b3.y * w1 + c3.y * w2,
+    z: a3.z * w0 + b3.z * w1 + c3.z * w2,
+  }
+}
+
+/// Clip 2D segment (p0, p1) against CCW triangle (t0, t1, t2).
+/// Returns Some((u0, u1)) parameter range in [0, 1] inside the triangle.
+fn clip_seg_to_tri_2d(
+  p0 : Vec2,
+  p1 : Vec2,
+  t0 : Vec2,
+  t1 : Vec2,
+  t2 : Vec2,
+) -> Option[(Double, Double)] {
+  let mut u0 = 0.0
+  let mut u1 = 1.0
+  let edges : Array[(Vec2, Vec2)] = [(t0, t1), (t1, t2), (t2, t0)]
+  for k in 0..<3 {
+    let (ea, eb) = edges[k]
+    let d0 = orient2d(ea, eb, p0)
+    let d1 = orient2d(ea, eb, p1)
+    let eps = -1e-11
+    if d0 < eps && d1 < eps {
+      return None
+    }
+    if d0 >= eps && d1 >= eps {
+      continue
+    }
+    let denom = d0 - d1
+    if math_abs(denom) < 1e-18 {
+      continue
+    }
+    let t = clamp_d(d0 / denom, 0.0, 1.0)
+    if d0 < 0.0 {
+      if t > u0 { u0 = t }
+    } else {
+      if t < u1 { u1 = t }
+    }
+    if u0 > u1 + 1e-10 {
+      return None
+    }
+  }
+  if u1 - u0 > 1e-9 {
+    Some((u0, u1))
+  } else {
+    None
+  }
+}
+
+/// Intersect triangle (v0, v1, v2) with plane (pn · x = pd).
+/// Returns parameter interval [tmin, tmax] along line O + t * dir, or None.
+fn tri_plane_interval(
+  v0 : Vec3,
+  v1 : Vec3,
+  v2 : Vec3,
+  d0 : Double,
+  d1 : Double,
+  d2 : Double,
+  line_o : Vec3,
+  line_d : Vec3,
+) -> Option[(Double, Double)] {
+  let pts : Array[Vec3] = Array::with_capacity(4)
+  let verts : Array[Vec3] = [v0, v1, v2]
+  let dists : Array[Double] = [d0, d1, d2]
+  for k in 0..<3 {
+    let a = verts[k]
+    let b = verts[(k + 1) % 3]
+    let da = dists[k]
+    let db = dists[(k + 1) % 3]
+    if da == 0.0 {
+      pts.push(a)
+    }
+    if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+      let t = da / (da - db)
+      pts.push(a.lerp(b, t))
+    }
+  }
+  if pts.length() == 0 {
+    return None
+  }
+  let mut tmin = 1e30
+  let mut tmax = -1e30
+  for i in 0..<pts.length() {
+    let t = pts[i].sub(line_o).dot(line_d)
+    if t < tmin { tmin = t }
+    if t > tmax { tmax = t }
+  }
+  Some((tmin, tmax))
+}
+
+fn add_seg_to_map(seg_map : Map[Int, Array[(Int, Int)]], tri_idx : Int, u : Int, v : Int) -> Unit {
+  if u == v {
+    return
+  }
+  let s = if u < v { (u, v) } else { (v, u) }
+  match seg_map.get(tri_idx) {
+    Some(arr) => {
+      for i in 0..<arr.length() {
+        let (a, b) = arr[i]
+        if a == s.0 && b == s.1 {
+          return
+        }
+      }
+      arr.push(s)
+    }
+    None => {
+      let arr : Array[(Int, Int)] = [s]
+      seg_map.set(tri_idx, arr)
+    }
+  }
+}
+
+/// Compute intersection segments between triangle ta of A and tb of B, interning into `vp`.
+fn intersect_tri_pair(
+  vp : VertPool,
+  a0 : Vec3,
+  a1 : Vec3,
+  a2 : Vec3,
+  b0 : Vec3,
+  b1 : Vec3,
+  b2 : Vec3,
+  ta : Int,
+  tb : Int,
+  segs_a : Map[Int, Array[(Int, Int)]],
+  segs_b : Map[Int, Array[(Int, Int)]],
+) -> Unit {
+  let na_raw = a1.sub(a0).cross(a2.sub(a0))
+  let la = na_raw.len()
+  if la < 1e-14 {
+    return
+  }
+  let na = na_raw.scale(1.0 / la)
+  let da = na.dot(a0)
+  let snap = 1e-8
+  let mut db0 = na.dot(b0) - da
+  let mut db1 = na.dot(b1) - da
+  let mut db2 = na.dot(b2) - da
+  if math_abs(db0) <= snap { db0 = 0.0 }
+  if math_abs(db1) <= snap { db1 = 0.0 }
+  if math_abs(db2) <= snap { db2 = 0.0 }
+  if (db0 > 0.0 && db1 > 0.0 && db2 > 0.0) || (db0 < 0.0 && db1 < 0.0 && db2 < 0.0) {
+    return
+  }
+  let nb_raw = b1.sub(b0).cross(b2.sub(b0))
+  let lb = nb_raw.len()
+  if lb < 1e-14 {
+    return
+  }
+  let nb = nb_raw.scale(1.0 / lb)
+  let db = nb.dot(b0)
+  let mut da0 = nb.dot(a0) - db
+  let mut da1 = nb.dot(a1) - db
+  let mut da2 = nb.dot(a2) - db
+  if math_abs(da0) <= snap { da0 = 0.0 }
+  if math_abs(da1) <= snap { da1 = 0.0 }
+  if math_abs(da2) <= snap { da2 = 0.0 }
+  if (da0 > 0.0 && da1 > 0.0 && da2 > 0.0) || (da0 < 0.0 && da1 < 0.0 && da2 < 0.0) {
+    return
+  }
+  // Check coplanar case
+  let line_d_raw = na.cross(nb)
+  let ld = line_d_raw.len()
+  if ld < 1e-6 || (db0 == 0.0 && db1 == 0.0 && db2 == 0.0) {
+    // Coplanar triangles! Project onto shared 2D plane and clip edges mutually.
+    let axis = dom_axis(na)
+    let mut flip = false
+    let mut pa0 = proj2d(a0, axis, false)
+    let mut pa1 = proj2d(a1, axis, false)
+    let mut pa2 = proj2d(a2, axis, false)
+    if orient2d(pa0, pa1, pa2) < 0.0 {
+      flip = true
+      pa0 = proj2d(a0, axis, true)
+      pa1 = proj2d(a1, axis, true)
+      pa2 = proj2d(a2, axis, true)
+    }
+    let pb0 = proj2d(b0, axis, flip)
+    let pb1 = proj2d(b1, axis, flip)
+    let pb2 = proj2d(b2, axis, flip)
+    // Ensure B is also CCW in 2D for clipping test
+    let (cb0, cb1, cb2) = if orient2d(pb0, pb1, pb2) >= 0.0 {
+      (pb0, pb1, pb2)
+    } else {
+      (pb0, pb2, pb1)
+    }
+    // Clip B's edges against A
+    let b_edges : Array[(Vec3, Vec3, Vec2, Vec2)] = [
+      (b0, b1, pb0, pb1),
+      (b1, b2, pb1, pb2),
+      (b2, b0, pb2, pb0),
+    ]
+    for k in 0..<3 {
+      let (q0, q1, qp0, qp1) = b_edges[k]
+      match clip_seg_to_tri_2d(qp0, qp1, pa0, pa1, pa2) {
+        Some((u0, u1)) => {
+          let p_start = q0.lerp(q1, u0)
+          let p_end = q0.lerp(q1, u1)
+          let id0 = vp_intern(vp, p_start)
+          let id1 = vp_intern(vp, p_end)
+          if id0 != id1 {
+            add_seg_to_map(segs_a, ta, id0, id1)
+            add_seg_to_map(segs_b, tb, id0, id1)
+          }
+        }
+        None => ()
+      }
+    }
+    // Clip A's edges against B
+    let a_edges : Array[(Vec3, Vec3, Vec2, Vec2)] = [
+      (a0, a1, pa0, pa1),
+      (a1, a2, pa1, pa2),
+      (a2, a0, pa2, pa0),
+    ]
+    for k in 0..<3 {
+      let (q0, q1, qp0, qp1) = a_edges[k]
+      match clip_seg_to_tri_2d(qp0, qp1, cb0, cb1, cb2) {
+        Some((u0, u1)) => {
+          let p_start = q0.lerp(q1, u0)
+          let p_end = q0.lerp(q1, u1)
+          let id0 = vp_intern(vp, p_start)
+          let id1 = vp_intern(vp, p_end)
+          if id0 != id1 {
+            add_seg_to_map(segs_a, ta, id0, id1)
+            add_seg_to_map(segs_b, tb, id0, id1)
+          }
+        }
+        None => ()
+      }
+    }
+    return
+  }
+  // Non-coplanar case: find exact line of intersection O + t * line_d
+  let line_d = line_d_raw.scale(1.0 / ld)
+  // Compute a point O on both planes: solve 2x2 on the two non-dominant axes of line_d
+  let d_axis = dom_axis(line_d)
+  let line_o = if d_axis == 2 {
+    // z = 0, solve na.x*x + na.y*y = da, nb.x*x + nb.y*y = db
+    let det = na.x * nb.y - na.y * nb.x
+    Vec3::{ x: (da * nb.y - na.y * db) / det, y: (na.x * db - da * nb.x) / det, z: 0.0 }
+  } else if d_axis == 1 {
+    // y = 0, solve na.x*x + na.z*z = da, nb.x*x + nb.z*z = db
+    let det = na.x * nb.z - na.z * nb.x
+    Vec3::{ x: (da * nb.z - na.z * db) / det, y: 0.0, z: (na.x * db - da * nb.x) / det }
+  } else {
+    // x = 0, solve na.y*y + na.z*z = da, nb.y*y + nb.z*z = db
+    let det = na.y * nb.z - na.z * nb.y
+    Vec3::{ x: 0.0, y: (da * nb.z - na.z * db) / det, z: (na.y * db - da * nb.y) / det }
+  }
+  let ia = match tri_plane_interval(a0, a1, a2, da0, da1, da2, line_o, line_d) {
+    Some(r) => r
+    None => return
+  }
+  let ib = match tri_plane_interval(b0, b1, b2, db0, db1, db2, line_o, line_d) {
+    Some(r) => r
+    None => return
+  }
+  let t0 = max_d(ia.0, ib.0)
+  let t1 = min_d(ia.1, ib.1)
+  if t1 - t0 > 1e-8 {
+    let p0 = line_o.add(line_d.scale(t0))
+    let p1 = line_o.add(line_d.scale(t1))
+    let id0 = vp_intern(vp, p0)
+    let id1 = vp_intern(vp, p1)
+    if id0 != id1 {
+      add_seg_to_map(segs_a, ta, id0, id1)
+      add_seg_to_map(segs_b, tb, id0, id1)
+    }
+  }
+}
+
+/// Check if 2D point p lies inside or on boundary of CCW triangle (a, b, c).
+fn point_in_tri_2d(p : Vec2, a : Vec2, b : Vec2, c : Vec2, tol : Double) -> Bool {
+  orient2d(a, b, p) >= -tol &&
+  orient2d(b, c, p) >= -tol &&
+  orient2d(c, a, p) >= -tol
+}
+
+/// Proper or endpoint 2D segment-segment intersection.
+/// Returns Some((t, u)) where p = a0 + t*(a1-a0) = b0 + u*(b1-b0), t,u in [0,1].
+fn seg_seg_intersect_2d(
+  a0 : Vec2,
+  a1 : Vec2,
+  b0 : Vec2,
+  b1 : Vec2,
+) -> Option[(Double, Double)] {
+  let da = a1.sub(a0)
+  let db = b1.sub(b0)
+  let denom = da.cross(db)
+  if math_abs(denom) < 1e-14 {
+    return None
+  }
+  let diff = b0.sub(a0)
+  let t = diff.cross(db) / denom
+  let u = diff.cross(da) / denom
+  if t >= -1e-7 && t <= 1.0 + 1e-7 && u >= -1e-7 && u <= 1.0 + 1e-7 {
+    Some((clamp_d(t, 0.0, 1.0), clamp_d(u, 0.0, 1.0)))
+  } else {
+    None
+  }
+}
+
+/// Check if two 2D segments cross strictly in their interiors (excluding shared endpoints).
+fn segs_strictly_cross_2d(a0 : Vec2, a1 : Vec2, b0 : Vec2, b1 : Vec2) -> Bool {
+  let da = a1.sub(a0)
+  let db = b1.sub(b0)
+  let denom = da.cross(db)
+  if math_abs(denom) < 1e-14 {
+    // Check collinear overlap
+    if math_abs(orient2d(a0, a1, b0)) < 1e-9 && math_abs(orient2d(a0, a1, b1)) < 1e-9 {
+      let l2 = da.len_sq()
+      if l2 < 1e-18 { return false }
+      let tb0 = b0.sub(a0).dot(da) / l2
+      let tb1 = b1.sub(a0).dot(da) / l2
+      let lo = min_d(tb0, tb1)
+      let hi = max_d(tb0, tb1)
+      return hi > 1e-6 && lo < 1.0 - 1e-6
+    }
+    return false
+  }
+  let diff = b0.sub(a0)
+  let t = diff.cross(db) / denom
+  let u = diff.cross(da) / denom
+  t > 1e-6 && t < 1.0 - 1e-6 && u > 1e-6 && u < 1.0 - 1e-6
+}
+
+/// Check if 2D point p lies strictly in the interior of polygon `poly` (even-odd ray rule).
+fn point_in_poly_2d(p : Vec2, poly : Array[Vec2]) -> Bool {
+  let n = poly.length()
+  let mut inside = false
+  for i in 0..<n {
+    let a = poly[i]
+    let b = poly[(i + 1) % n]
+    if (a.y > p.y) != (b.y > p.y) {
+      let x_int = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y)
+      if p.x < x_int {
+        inside = !inside
+      }
+    }
+  }
+  inside
+}
+
+/// Pinch-safe 2D ear clipping for simple polygons (including bridge-connected hole loops).
+fn triangulate_face_2d(verts : Array[Int], coords : Array[Vec2]) -> Array[(Int, Int, Int)] {
+  let n = verts.length()
+  let out : Array[(Int, Int, Int)] = Array::with_capacity(max_i(n - 2, 0))
+  if n < 3 {
+    return out
+  }
+  if n == 3 {
+    if orient2d(coords[0], coords[1], coords[2]) > 1e-14 {
+      out.push((verts[0], verts[1], verts[2]))
+    }
+    return out
+  }
+  let ring : Array[Int] = Array::with_capacity(n)
+  for i in 0..<n {
+    ring.push(i)
+  }
+  let mut guard_iter = n * n + 32
+  while ring.length() > 3 && guard_iter > 0 {
+    guard_iter = guard_iter - 1
+    let m = ring.length()
+    let mut clipped = false
+    for i in 0..<m {
+      let ip = ring[(i + m - 1) % m]
+      let ic = ring[i]
+      let in_ = ring[(i + 1) % m]
+      let a = coords[ip]
+      let b = coords[ic]
+      let c = coords[in_]
+      let area2 = orient2d(a, b, c)
+      if area2 <= 1e-12 {
+        continue
+      }
+      // Check no distinct vertex lies inside or on triangle (a, b, c)
+      let mut bad = false
+      for k in 0..<m {
+        let ik = ring[k]
+        if ik == ip || ik == ic || ik == in_ {
+          continue
+        }
+        let p = coords[ik]
+        // Skip vertices at exact same 2D position (pinch bridge vertices)
+        if p.sub(a).len_sq() < 1e-14 || p.sub(b).len_sq() < 1e-14 || p.sub(c).len_sq() < 1e-14 {
+          continue
+        }
+        if orient2d(a, b, p) >= -1e-11 && orient2d(b, c, p) >= -1e-11 && orient2d(c, a, p) >= -1e-11 {
+          bad = true
+          break
+        }
+      }
+      if bad {
+        continue
+      }
+      // Check diagonal (a, c) does not cross any non-incident edge of current ring
+      for k in 0..<m {
+        let e0 = ring[k]
+        let e1 = ring[(k + 1) % m]
+        if e0 == ip || e0 == in_ || e1 == ip || e1 == in_ {
+          continue
+        }
+        let pe0 = coords[e0]
+        let pe1 = coords[e1]
+        if pe0.sub(a).len_sq() < 1e-14 || pe0.sub(c).len_sq() < 1e-14 ||
+          pe1.sub(a).len_sq() < 1e-14 || pe1.sub(c).len_sq() < 1e-14 {
+          continue
+        }
+        if segs_strictly_cross_2d(a, c, pe0, pe1) {
+          bad = true
+          break
+        }
+      }
+      if bad {
+        continue
+      }
+      // Also verify centroid of candidate ear lies inside current ring (guards pinch-bridge inversions)
+      let cent = Vec2::{ x: (a.x + b.x + c.x) / 3.0, y: (a.y + b.y + c.y) / 3.0 }
+      let cur_poly : Array[Vec2] = Array::with_capacity(m)
+      for k in 0..<m {
+        cur_poly.push(coords[ring[k]])
+      }
+      if !point_in_poly_2d(cent, cur_poly) {
+        continue
+      }
+      out.push((verts[ip], verts[ic], verts[in_]))
+      let next_ring : Array[Int] = Array::with_capacity(m - 1)
+      for k in 0..<m {
+        if k != i {
+          next_ring.push(ring[k])
+        }
+      }
+      ring.clear()
+      for k in 0..<next_ring.length() {
+        ring.push(next_ring[k])
+      }
+      clipped = true
+      break
+    }
+    if !clipped {
+      // Collinear / degenerate fallback: remove most collinear vertex or best positive ear
+      let mut best_i = 0
+      let mut best_score = 1e30
+      for i in 0..<m {
+        let ip = ring[(i + m - 1) % m]
+        let ic = ring[i]
+        let in_ = ring[(i + 1) % m]
+        let a2 = orient2d(coords[ip], coords[ic], coords[in_])
+        let s = math_abs(a2)
+        if s < best_score {
+          best_score = s
+          best_i = i
+        }
+      }
+      let ip = ring[(best_i + m - 1) % m]
+      let ic = ring[best_i]
+      let in_ = ring[(best_i + 1) % m]
+      if orient2d(coords[ip], coords[ic], coords[in_]) > 1e-12 {
+        out.push((verts[ip], verts[ic], verts[in_]))
+      }
+      let next_ring : Array[Int] = Array::with_capacity(m - 1)
+      for k in 0..<m {
+        if k != best_i {
+          next_ring.push(ring[k])
+        }
+      }
+      ring.clear()
+      for k in 0..<next_ring.length() {
+        ring.push(next_ring[k])
+      }
+    }
+  }
+  if ring.length() == 3 {
+    let a = coords[ring[0]]
+    let b = coords[ring[1]]
+    let c = coords[ring[2]]
+    if orient2d(a, b, c) > 1e-14 {
+      out.push((verts[ring[0]], verts[ring[1]], verts[ring[2]]))
+    }
+  }
+  out
+}
+
+/// Split a single triangle (v0, v1, v2) along constraint segments using 2D PSLG + DCEL + ear clipping.
+/// Also records any new split vertices that lie on the triangle's 3 original boundary edges into `edge_splits`.
+fn split_triangle_pslg(
+  vp : VertPool,
+  v0 : Int,
+  v1 : Int,
+  v2 : Int,
+  extra_segs : Array[(Int, Int)],
+  edge_splits : Map[(Int, Int), Array[Int]],
+) -> Array[(Int, Int, Int)] {
+  let p0 = vp_get(vp, v0)
+  let p1 = vp_get(vp, v1)
+  let p2 = vp_get(vp, v2)
+  let n = p1.sub(p0).cross(p2.sub(p0))
+  if n.len_sq() < 1e-24 {
+    return []
+  }
+  let axis = dom_axis(n)
+  let mut flip = false
+  let mut a2 = proj2d(p0, axis, false)
+  let mut b2 = proj2d(p1, axis, false)
+  let mut c2 = proj2d(p2, axis, false)
+  if orient2d(a2, b2, c2) < 0.0 {
+    flip = true
+    a2 = proj2d(p0, axis, true)
+    b2 = proj2d(p1, axis, true)
+    c2 = proj2d(p2, axis, true)
+  }
+  // Local vertex list: maps global vp_id -> local index
+  let g_ids : Array[Int] = [v0, v1, v2]
+  let pts2d : Array[Vec2] = [a2, b2, c2]
+  let g_to_l : Map[Int, Int] = Map::with_capacity(32)
+  g_to_l.set(v0, 0)
+  g_to_l.set(v1, 1)
+  g_to_l.set(v2, 2)
+  let add_local = fn(gid : Int) -> Int {
+    match g_to_l.get(gid) {
+      Some(li) => li
+      None => {
+        let li = g_ids.length()
+        g_ids.push(gid)
+        pts2d.push(proj2d(vp_get(vp, gid), axis, flip))
+        g_to_l.set(gid, li)
+        li
+      }
+    }
+  }
+  // Raw segment list (local indices) starting with triangle boundary edges
+  let raw_segs : Array[(Int, Int)] = [(0, 1), (1, 2), (2, 0)]
+  // Include any propagated edge split points on the 3 boundary edges
+  let bnd_pairs : Array[(Int, Int)] = [(v0, v1), (v1, v2), (v2, v0)]
+  for k in 0..<3 {
+    let (bu, bv) = bnd_pairs[k]
+    let ek = if bu < bv { (bu, bv) } else { (bv, bu) }
+    match edge_splits.get(ek) {
+      Some(arr) => {
+        for j in 0..<arr.length() {
+          let _ = add_local(arr[j])
+        }
+      }
+      None => ()
+    }
+  }
+  // Clip and add all extra constraint segments
+  for k in 0..<extra_segs.length() {
+    let (su, sv) = extra_segs[k]
+    if su == sv { continue }
+    let sp0 = proj2d(vp_get(vp, su), axis, flip)
+    let sp1 = proj2d(vp_get(vp, sv), axis, flip)
+    match clip_seg_to_tri_2d(sp0, sp1, a2, b2, c2) {
+      Some((u0, u1)) => {
+        let id0 = if u0 <= 1e-7 {
+          su
+        } else {
+          let q2 = sp0.add(sp1.sub(sp0).scale(u0))
+          vp_intern(vp, lift_to_tri(q2, a2, b2, c2, p0, p1, p2))
+        }
+        let id1 = if u1 >= 1.0 - 1e-7 {
+          sv
+        } else {
+          let q2 = sp0.add(sp1.sub(sp0).scale(u1))
+          vp_intern(vp, lift_to_tri(q2, a2, b2, c2, p0, p1, p2))
+        }
+        if id0 != id1 {
+          let l0 = add_local(id0)
+          let l1 = add_local(id1)
+          if l0 != l1 {
+            raw_segs.push((l0, l1))
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  // If no extra segments and no extra vertices on boundary, return original triangle directly!
+  if raw_segs.length() == 3 && g_ids.length() == 3 {
+    return [(v0, v1, v2)]
+  }
+  // Step 1: Compute all pairwise segment-segment intersections -> add new vertices
+  let n_raw = raw_segs.length()
+  for i in 0..<n_raw {
+    let (ai, aj) = raw_segs[i]
+    let pa0 = pts2d[ai]
+    let pa1 = pts2d[aj]
+    for j in (i + 1)..<n_raw {
+      let (bi, bj) = raw_segs[j]
+      if ai == bi || ai == bj || aj == bi || aj == bj {
+        continue
+      }
+      match seg_seg_intersect_2d(pa0, pa1, pts2d[bi], pts2d[bj]) {
+        Some((t, _)) => {
+          let q2 = pa0.add(pa1.sub(pa0).scale(t))
+          if point_in_tri_2d(q2, a2, b2, c2, 1e-6) {
+            let gid = vp_intern(vp, lift_to_tri(q2, a2, b2, c2, p0, p1, p2))
+            let _ = add_local(gid)
+          }
+        }
+        None => ()
+      }
+    }
+  }
+  // Record any new vertices that lie strictly on any of the 3 boundary edges into edge_splits
+  let nv = g_ids.length()
+  for k in 0..<3 {
+    let (bu, bv) = bnd_pairs[k]
+    let ek = if bu < bv { (bu, bv) } else { (bv, bu) }
+    let ep0 = pts2d[k]
+    let ep1 = pts2d[(k + 1) % 3]
+    let ed = ep1.sub(ep0)
+    let elen2 = ed.len_sq()
+    if elen2 < 1e-18 { continue }
+    let elen = math_sqrt(elen2)
+    for vi in 3..<nv {
+      let q = pts2d[vi]
+      let d_line = math_abs(ed.cross(q.sub(ep0))) / elen
+      if d_line <= 1e-6 {
+        let t = q.sub(ep0).dot(ed) / elen2
+        if t > 1e-6 && t < 1.0 - 1e-6 {
+          let gid = g_ids[vi]
+          match edge_splits.get(ek) {
+            Some(arr) => {
+              let mut exists = false
+              for z in 0..<arr.length() {
+                if arr[z] == gid { exists = true; break }
+              }
+              if !exists { arr.push(gid) }
+            }
+            None => {
+              let arr : Array[Int] = [gid]
+              edge_splits.set(ek, arr)
+            }
+          }
+        }
+      }
+    }
+  }
+  // Step 2: Subdivide every raw segment at every local vertex lying on it -> deduplicated atomic segments
+  let seg_set : Map[(Int, Int), Bool] = Map::with_capacity(n_raw * 3)
+  let atomic_segs : Array[(Int, Int)] = Array::with_capacity(n_raw * 2)
+  for s in 0..<n_raw {
+    let (u, v) = raw_segs[s]
+    let pu = pts2d[u]
+    let pv = pts2d[v]
+    let d = pv.sub(pu)
+    let l2 = d.len_sq()
+    if l2 < 1e-18 { continue }
+    let l = math_sqrt(l2)
+    // Collect vertices lying on segment (u, v) with parameter t in [0, 1]
+    let on_v : Array[Int] = [u, v]
+    let on_t : Array[Double] = [0.0, 1.0]
+    for vi in 0..<nv {
+      if vi == u || vi == v { continue }
+      let q = pts2d[vi]
+      let dist = math_abs(d.cross(q.sub(pu))) / l
+      if dist <= 1e-6 {
+        let t = q.sub(pu).dot(d) / l2
+        if t > 1e-6 && t < 1.0 - 1e-6 {
+          on_v.push(vi)
+          on_t.push(t)
+        }
+      }
+    }
+    // Insertion sort on_v by on_t
+    for i in 1..<on_v.length() {
+      let kv = on_v[i]
+      let kt = on_t[i]
+      let mut j = i - 1
+      while j >= 0 && on_t[j] > kt {
+        on_v[j + 1] = on_v[j]
+        on_t[j + 1] = on_t[j]
+        j = j - 1
+      }
+      on_v[j + 1] = kv
+      on_t[j + 1] = kt
+    }
+    for i in 0..<(on_v.length() - 1) {
+      let a = on_v[i]
+      let b = on_v[i + 1]
+      if a == b { continue }
+      if pts2d[a].sub(pts2d[b]).len_sq() < 1e-14 { continue }
+      let mid = pts2d[a].add(pts2d[b]).scale(0.5)
+      if !point_in_tri_2d(mid, a2, b2, c2, 1e-5) { continue }
+      let key = if a < b { (a, b) } else { (b, a) }
+      if !seg_set.get(key).unwrap_or(false) {
+        seg_set.set(key, true)
+        atomic_segs.push(key)
+      }
+    }
+  }
+  // Step 3: Connect any disconnected interior island/hole components to the outer boundary via non-crossing bridges!
+  let parent : Array[Int] = Array::with_capacity(nv)
+  for i in 0..<nv { parent.push(i) }
+  for i in 0..<atomic_segs.length() {
+    let (a, b) = atomic_segs[i]
+    uf_union(parent, a, b)
+  }
+  let mut bridge_guard = nv + 4
+  while bridge_guard > 0 {
+    bridge_guard = bridge_guard - 1
+    let main_root = uf_find(parent, 0)
+    // Find any vertex in a different component that participates in at least one segment
+    let used_in_seg : Array[Bool] = Array::make(nv, false)
+    for i in 0..<atomic_segs.length() {
+      let (a, b) = atomic_segs[i]
+      used_in_seg[a] = true
+      used_in_seg[b] = true
+    }
+    let mut best_u = -1
+    let mut best_v = -1
+    let mut best_d2 = 1e30
+    for u in 0..<nv {
+      if !used_in_seg[u] || uf_find(parent, u) == main_root {
+        continue
+      }
+      for v in 0..<nv {
+        if !used_in_seg[v] || uf_find(parent, v) != main_root {
+          continue
+        }
+        let d2 = pts2d[u].sub(pts2d[v]).len_sq()
+        if d2 >= best_d2 || d2 < 1e-14 {
+          continue
+        }
+        // Verify bridge (u, v) does not cross any existing atomic segment or hit another vertex
+        let pu = pts2d[u]
+        let pv = pts2d[v]
+        let mut crosses = false
+        for s in 0..<atomic_segs.length() {
+          let (sa, sb) = atomic_segs[s]
+          if sa == u || sa == v || sb == u || sb == v {
+            continue
+          }
+          if segs_strictly_cross_2d(pu, pv, pts2d[sa], pts2d[sb]) {
+            crosses = true
+            break
+          }
+        }
+        if !crosses {
+          // Also check no intermediate vertex lies on segment (u, v)
+          let d = pv.sub(pu)
+          let l2 = d.len_sq()
+          let l = math_sqrt(l2)
+          for w in 0..<nv {
+            if w == u || w == v || !used_in_seg[w] { continue }
+            let qw = pts2d[w]
+            if math_abs(d.cross(qw.sub(pu))) / l <= 1e-6 {
+              let t = qw.sub(pu).dot(d) / l2
+              if t > 1e-5 && t < 1.0 - 1e-5 {
+                crosses = true
+                break
+              }
+            }
+          }
+        }
+        if !crosses {
+          best_d2 = d2
+          best_u = u
+          best_v = v
+        }
+      }
+    }
+    if best_u < 0 {
+      break
+    }
+    let key = if best_u < best_v { (best_u, best_v) } else { (best_v, best_u) }
+    if !seg_set.get(key).unwrap_or(false) {
+      seg_set.set(key, true)
+      atomic_segs.push(key)
+    }
+    uf_union(parent, best_u, best_v)
+  }
+  // Step 4: Build DCEL half-edges (two per atomic segment), sort outgoing by angle at each vertex
+  let n_he = atomic_segs.length() * 2
+  let he_from : Array[Int] = Array::with_capacity(n_he)
+  let he_to : Array[Int] = Array::with_capacity(n_he)
+  let he_ang : Array[Double] = Array::with_capacity(n_he)
+  let out_edges : Array[Array[Int]] = Array::with_capacity(nv)
+  for _ in 0..<nv {
+    out_edges.push(Array::with_capacity(6))
+  }
+  for i in 0..<atomic_segs.length() {
+    let (a, b) = atomic_segs[i]
+    let pa = pts2d[a]
+    let pb = pts2d[b]
+    let h0 = he_from.length()
+    he_from.push(a)
+    he_to.push(b)
+    he_ang.push(math_atan2(pb.y - pa.y, pb.x - pa.x))
+    out_edges[a].push(h0)
+    let h1 = he_from.length()
+    he_from.push(b)
+    he_to.push(a)
+    he_ang.push(math_atan2(pa.y - pb.y, pa.x - pb.x))
+    out_edges[b].push(h1)
+  }
+  // Sort outgoing half-edges at each vertex by CCW angle
+  for v in 0..<nv {
+    let arr = out_edges[v]
+    for i in 1..<arr.length() {
+      let kh = arr[i]
+      let ka = he_ang[kh]
+      let mut j = i - 1
+      while j >= 0 && he_ang[arr[j]] > ka {
+        arr[j + 1] = arr[j]
+        j = j - 1
+      }
+      arr[j + 1] = kh
+    }
+  }
+  // Compute next half-edge around left (CCW) face for each half-edge
+  let he_next : Array[Int] = Array::make(n_he, -1)
+  for h in 0..<n_he {
+    let v = he_to[h]
+    let twin = h ^ 1
+    let arr = out_edges[v]
+    let deg = arr.length()
+    if deg == 0 { continue }
+    let mut pos = -1
+    for i in 0..<deg {
+      if arr[i] == twin {
+        pos = i
+        break
+      }
+    }
+    if pos >= 0 {
+      he_next[h] = arr[(pos + deg - 1) % deg]
+    }
+  }
+  // Step 5: Trace minimal faces; triangulate all positive-area interior faces
+  let visited : Array[Bool] = Array::make(n_he, false)
+  let out_tris : Array[(Int, Int, Int)] = Array::with_capacity(8)
+  for h in 0..<n_he {
+    if visited[h] || he_next[h] < 0 {
+      continue
+    }
+    let cycle_v : Array[Int] = Array::with_capacity(8)
+    let cycle_p : Array[Vec2] = Array::with_capacity(8)
+    let mut cur = h
+    let mut steps = 0
+    let mut closed = false
+    while steps <= n_he + 2 {
+      if visited[cur] {
+        closed = cur == h
+        break
+      }
+      visited[cur] = true
+      let v_loc = he_from[cur]
+      cycle_v.push(g_ids[v_loc])
+      cycle_p.push(pts2d[v_loc])
+      let nxt = he_next[cur]
+      if nxt < 0 { break }
+      cur = nxt
+      steps = steps + 1
+    }
+    if !closed || cycle_v.length() < 3 {
+      continue
+    }
+    let area = polygon_signed_area_2d(cycle_p)
+    if area <= 1e-12 {
+      // Negative area = outer infinite face
+      continue
+    }
+    let ftris = triangulate_face_2d(cycle_v, cycle_p)
+    for k in 0..<ftris.length() {
+      let (t0, t1, t2) = ftris[k]
+      if t0 != t1 && t1 != t2 && t2 != t0 {
+        out_tris.push((t0, t1, t2))
+      }
+    }
+  }
+  if out_tris.length() == 0 {
+    return [(v0, v1, v2)]
+  }
+  out_tris
+}
+
+/// Split all triangles of a mesh given intersection segments, with full T-junction edge propagation.
+struct SplitMesh {
+  ti : Array[Int]
+  tj : Array[Int]
+  tk : Array[Int]
+  mat_ids : Array[Int]
+  face_groups : Array[Int]
+}
+
+fn split_mesh_with_segs(
+  vp : VertPool,
+  mesh : Mesh,
+  v_map : Array[Int],
+  segs_map : Map[Int, Array[(Int, Int)]],
+) -> SplitMesh {
+  let nt = mesh.tri_count()
+  let edge_splits : Map[(Int, Int), Array[Int]] = Map::with_capacity(64)
+  // Pass 1: split all directly intersected triangles and record boundary edge splits
+  let pass1_tris : Array[Option[Array[(Int, Int, Int)]]] = Array::with_capacity(nt)
+  for t in 0..<nt {
+    let v0 = v_map[mesh.ti[t]]
+    let v1 = v_map[mesh.tj[t]]
+    let v2 = v_map[mesh.tk[t]]
+    match segs_map.get(t) {
+      Some(segs) if segs.length() > 0 => {
+        let sub = split_triangle_pslg(vp, v0, v1, v2, segs, edge_splits)
+        pass1_tris.push(Some(sub))
+      }
+      _ => pass1_tris.push(None)
+    }
+  }
+  // Pass 2: re-split any triangle (split or unsplit) whose boundary edge gained new split points!
+  let out_i : Array[Int] = Array::with_capacity(nt * 2)
+  let out_j : Array[Int] = Array::with_capacity(nt * 2)
+  let out_k : Array[Int] = Array::with_capacity(nt * 2)
+  let out_m : Array[Int] = Array::with_capacity(nt * 2)
+  let out_g : Array[Int] = Array::with_capacity(nt * 2)
+  for t in 0..<nt {
+    let v0 = v_map[mesh.ti[t]]
+    let v1 = v_map[mesh.tj[t]]
+    let v2 = v_map[mesh.tk[t]]
+    let mid = mesh.mat_ids[t]
+    let grp = mesh.face_groups[t]
+    let e0 = if v0 < v1 { (v0, v1) } else { (v1, v0) }
+    let e1 = if v1 < v2 { (v1, v2) } else { (v2, v1) }
+    let e2 = if v2 < v0 { (v2, v0) } else { (v0, v2) }
+    let has_edge_split =
+      edge_splits.get(e0).is_some() ||
+      edge_splits.get(e1).is_some() ||
+      edge_splits.get(e2).is_some()
+    let sub = if has_edge_split {
+      let segs = segs_map.get(t).unwrap_or([])
+      split_triangle_pslg(vp, v0, v1, v2, segs, edge_splits)
+    } else {
+      match pass1_tris[t] {
+        Some(s) => s
+        None => [(v0, v1, v2)]
+      }
+    }
+    for k in 0..<sub.length() {
+      let (a, b, c) = sub[k]
+      out_i.push(a)
+      out_j.push(b)
+      out_k.push(c)
+      out_m.push(mid)
+      out_g.push(grp)
+    }
+  }
+  SplitMesh::{ ti: out_i, tj: out_j, tk: out_k, mat_ids: out_m, face_groups: out_g }
+}
+
+/// Classification of a candidate triangle relative to the other solid.
+/// 0 = OUTSIDE, 1 = INSIDE, 2 = COPLANAR_SAME, 3 = COPLANAR_OPP
+fn classify_tri_against_mesh(
+  vp : VertPool,
+  a : Int,
+  b : Int,
+  c : Int,
+  other : Mesh,
+  other_bvh : Bvh,
+) -> Int {
+  let pa = vp_get(vp, a)
+  let pb = vp_get(vp, b)
+  let pc = vp_get(vp, c)
+  let cent = Vec3::{
+    x: (pa.x + pb.x + pc.x) / 3.0,
+    y: (pa.y + pb.y + pc.y) / 3.0,
+    z: (pa.z + pb.z + pc.z) / 3.0,
+  }
+  let n = pb.sub(pa).cross(pc.sub(pa)).norm()
+  // Quick AABB check against other mesh bounds
+  let qbox = Aabb::{
+    min_x: cent.x,
+    min_y: cent.y,
+    min_z: cent.z,
+    max_x: cent.x,
+    max_y: cent.y,
+    max_z: cent.z,
+  }
+  if !other_bvh.is_empty() && !other_bvh.boxes[0].overlaps(qbox, 1e-5) {
+    return 0
+  }
+  // Check coplanar overlap with any triangle of `other`
+  let near : Array[Int] = Array::with_capacity(8)
+  other_bvh.query_aabb(qbox, 1e-5, near)
+  for k in 0..<near.length() {
+    let ot = near[k]
+    let oa = other.vert(other.ti[ot])
+    let ob = other.vert(other.tj[ot])
+    let oc = other.vert(other.tk[ot])
+    let d2 = point_tri_dist_sq(cent, oa, ob, oc)
+    if d2 <= 1e-10 {
+      let on = ob.sub(oa).cross(oc.sub(oa)).norm()
+      let dp = n.dot(on)
+      if dp > 0.999 {
+        return 2
+      } else if dp < -0.999 {
+        return 3
+      }
+    }
+  }
+  // Exact generalized winding number classification
+  let wn = mesh_winding_number(other, cent)
+  if wn > 0.5 { 1 } else { 0 }
+}
+
+fn csg_execute_once(a : Mesh, b : Mesh, op : BoolOp) -> Mesh {
+  let vp = vp_new(1e-7)
+  let va_map : Array[Int] = Array::with_capacity(a.vert_count())
+  for i in 0..<a.vert_count() {
+    va_map.push(vp_intern(vp, a.vert(i)))
+  }
+  let vb_map : Array[Int] = Array::with_capacity(b.vert_count())
+  for i in 0..<b.vert_count() {
+    vb_map.push(vp_intern(vp, b.vert(i)))
+  }
+  let bvh_a = bvh_build(a)
+  let bvh_b = bvh_build(b)
+  let pairs = bvh_overlap_pairs(bvh_a, bvh_b, 1e-6)
+  // Fast disjoint paths
+  if pairs.length() == 0 {
+    let a_in_b = if a.tri_count() > 0 {
+      mesh_winding_number(b, a.tri_centroid(0)) > 0.5
+    } else {
+      false
+    }
+    let b_in_a = if b.tri_count() > 0 {
+      mesh_winding_number(a, b.tri_centroid(0)) > 0.5
+    } else {
+      false
+    }
+    return match op {
+      Union => if a_in_b { b.copy() } else if b_in_a { a.copy() } else { a.merge(b) }
+      Intersect => if a_in_b { a.copy() } else if b_in_a { b.copy() } else { mesh_new() }
+      Cut => if a_in_b { mesh_new() } else if b_in_a { a.merge(b.flip_winding()) } else { a.copy() }
+    }
+  }
+  let segs_a : Map[Int, Array[(Int, Int)]] = Map::with_capacity(pairs.length())
+  let segs_b : Map[Int, Array[(Int, Int)]] = Map::with_capacity(pairs.length())
+  for p in 0..<pairs.length() {
+    let (ta, tb) = pairs[p]
+    intersect_tri_pair(
+      vp,
+      a.vert(a.ti[ta]), a.vert(a.tj[ta]), a.vert(a.tk[ta]),
+      b.vert(b.ti[tb]), b.vert(b.tj[tb]), b.vert(b.tk[tb]),
+      ta, tb,
+      segs_a, segs_b,
+    )
+  }
+  let sa = split_mesh_with_segs(vp, a, va_map, segs_a)
+  let sb = split_mesh_with_segs(vp, b, vb_map, segs_b)
+  // Build output mesh with merged material table
+  let out = mesh_new()
+  out.materials.clear()
+  for i in 0..<a.materials.length() {
+    out.materials.push(a.materials[i])
+  }
+  if out.materials.length() == 0 {
+    out.materials.push(material_default())
+  }
+  let b_mat_remap : Array[Int] = Array::with_capacity(b.materials.length())
+  for i in 0..<b.materials.length() {
+    b_mat_remap.push(out.ensure_material(b.materials[i]))
+  }
+  let mut max_ga = -1
+  for i in 0..<a.face_groups.length() {
+    if a.face_groups[i] > max_ga { max_ga = a.face_groups[i] }
+  }
+  let g_off = max_ga + 1
+  for i in 0..<vp.vx.length() {
+    let _ = out.add_vert(vp.vx[i], vp.vy[i], vp.vz[i])
+  }
+  // Emit surviving triangles of A
+  for t in 0..<sa.ti.length() {
+    let i0 = sa.ti[t]
+    let i1 = sa.tj[t]
+    let i2 = sa.tk[t]
+    let cls = classify_tri_against_mesh(vp, i0, i1, i2, b, bvh_b)
+    let keep = match op {
+      Union => cls == 0 || cls == 2
+      Intersect => cls == 1 || cls == 2
+      Cut => cls == 0 || cls == 3
+    }
+    if keep {
+      out.add_tri(i0, i1, i2, sa.mat_ids[t], sa.face_groups[t])
+    }
+  }
+  // Emit surviving triangles of B
+  for t in 0..<sb.ti.length() {
+    let i0 = sb.ti[t]
+    let i1 = sb.tj[t]
+    let i2 = sb.tk[t]
+    let cls = classify_tri_against_mesh(vp, i0, i1, i2, a, bvh_a)
+    let mid = if sb.mat_ids[t] >= 0 && sb.mat_ids[t] < b_mat_remap.length() {
+      b_mat_remap[sb.mat_ids[t]]
+    } else {
+      0
+    }
+    let grp = if sb.face_groups[t] >= 0 { sb.face_groups[t] + g_off } else { -1 }
+    match op {
+      Union => if cls == 0 { out.add_tri(i0, i1, i2, mid, grp) }
+      Intersect => if cls == 1 { out.add_tri(i0, i1, i2, mid, grp) }
+      Cut => if cls == 1 { out.add_tri(i0, i2, i1, mid, grp) } // Flipped inward wall!
+    }
+  }
+  out.weld(1e-7)
+}
+
+/// Execute a manifold CSG boolean with strict watertight validation.
+/// If `strict` is true, returns Err on non-watertight output or grazing approximation.
+pub fn csg_bool(a : Mesh, b : Mesh, op : BoolOp, strict : Bool) -> Result[CsgResult, String] {
+  if a.tri_count() == 0 {
+    return match op {
+      Union => Ok(CsgResult::{ mesh: b.copy(), stats: b.audit_topology(), approximate: false })
+      Cut => Ok(CsgResult::{ mesh: mesh_new(), stats: mesh_new().audit_topology(), approximate: false })
+      Intersect => Ok(CsgResult::{ mesh: mesh_new(), stats: mesh_new().audit_topology(), approximate: false })
+    }
+  }
+  if b.tri_count() == 0 {
+    return match op {
+      Union => Ok(CsgResult::{ mesh: a.copy(), stats: a.audit_topology(), approximate: false })
+      Cut => Ok(CsgResult::{ mesh: a.copy(), stats: a.audit_topology(), approximate: false })
+      Intersect => Ok(CsgResult::{ mesh: mesh_new(), stats: mesh_new().audit_topology(), approximate: false })
+    }
+  }
+  let res = csg_execute_once(a, b, op)
+  let stats = res.audit_topology()
+  if res.tri_count() == 0 || (stats.is_watertight && stats.is_positive_volume) {
+    return Ok(CsgResult::{ mesh: res, stats, approximate: false })
+  }
+  // Fallback retry with deterministic micro-perturbation on B for grazing tangent coincidences
+  let b_pert = b.transform(mat4_translate(1.37e-5, -2.11e-5, 1.73e-5))
+  let res2 = csg_execute_once(a, b_pert, op)
+  let stats2 = res2.audit_topology()
+  if stats2.is_watertight && stats2.is_positive_volume {
+    if strict {
+      return Err("CHISEL_BOOLEAN_APPROXIMATE: exact boolean had boundary=" +
+        stats.boundary_edges.to_string() + " non_manifold=" + stats.non_manifold_edges.to_string() +
+        " (clean only with 2e-5 perturbation; use --no-strict or adjust tool overlap)")
+    }
+    return Ok(CsgResult::{ mesh: res2, stats: stats2, approximate: true })
+  }
+  if strict {
+    Err("CHISEL_NON_WATERTIGHT: boolean produced boundary_edges=" +
+      stats.boundary_edges.to_string() + " non_manifold_edges=" +
+      stats.non_manifold_edges.to_string() + " degen=" + stats.degenerate_tris.to_string())
+  } else {
+    Ok(CsgResult::{ mesh: res, stats, approximate: true })
+  }
+}
+
+pub fn csg_union(a : Mesh, b : Mesh, strict : Bool) -> Result[CsgResult, String] {
+  csg_bool(a, b, BoolOp::Union, strict)
+}
+
+pub fn csg_cut(a : Mesh, b : Mesh, strict : Bool) -> Result[CsgResult, String] {
+  csg_bool(a, b, BoolOp::Cut, strict)
+}
+
+pub fn csg_intersect(a : Mesh, b : Mesh, strict : Bool) -> Result[CsgResult, String] {
+  csg_bool(a, b, BoolOp::Intersect, strict)
+}

@@ -1,0 +1,431 @@
+///| Core double-precision 2D/3D math primitives for Chisel geometry kernel.
+
+pub let PI : Double = 3.14159265358979323846
+pub let TWO_PI : Double = 6.28318530717958647692
+pub let HALF_PI : Double = 1.57079632679489661923
+pub let DEG2RAD : Double = 0.01745329251994329577
+pub let EPS : Double = 1e-9
+
+pub fn min_d(a : Double, b : Double) -> Double {
+  if a < b { a } else { b }
+}
+
+pub fn max_d(a : Double, b : Double) -> Double {
+  if a > b { a } else { b }
+}
+
+pub fn clamp_d(x : Double, lo : Double, hi : Double) -> Double {
+  if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn min_i(a : Int, b : Int) -> Int {
+  if a < b { a } else { b }
+}
+
+pub fn max_i(a : Int, b : Int) -> Int {
+  if a > b { a } else { b }
+}
+
+pub fn lerp_d(a : Double, b : Double, t : Double) -> Double {
+  a + (b - a) * t
+}
+
+pub val struct Vec2 {
+  x : Double
+  y : Double
+}
+
+pub fn vec2(x : Double, y : Double) -> Vec2 {
+  Vec2::{ x, y }
+}
+
+pub fn Vec2::add(self : Vec2, o : Vec2) -> Vec2 {
+  Vec2::{ x: self.x + o.x, y: self.y + o.y }
+}
+
+pub fn Vec2::sub(self : Vec2, o : Vec2) -> Vec2 {
+  Vec2::{ x: self.x - o.x, y: self.y - o.y }
+}
+
+pub fn Vec2::scale(self : Vec2, s : Double) -> Vec2 {
+  Vec2::{ x: self.x * s, y: self.y * s }
+}
+
+pub fn Vec2::dot(self : Vec2, o : Vec2) -> Double {
+  self.x * o.x + self.y * o.y
+}
+
+pub fn Vec2::cross(self : Vec2, o : Vec2) -> Double {
+  self.x * o.y - self.y * o.x
+}
+
+pub fn Vec2::len_sq(self : Vec2) -> Double {
+  self.x * self.x + self.y * self.y
+}
+
+pub fn Vec2::len(self : Vec2) -> Double {
+  math_sqrt(self.len_sq())
+}
+
+pub fn orient2d(a : Vec2, b : Vec2, c : Vec2) -> Double {
+  (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+pub val struct Vec3 {
+  x : Double
+  y : Double
+  z : Double
+}
+
+pub fn vec3(x : Double, y : Double, z : Double) -> Vec3 {
+  Vec3::{ x, y, z }
+}
+
+pub fn vec3_zero() -> Vec3 {
+  Vec3::{ x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn Vec3::add(self : Vec3, o : Vec3) -> Vec3 {
+  Vec3::{ x: self.x + o.x, y: self.y + o.y, z: self.z + o.z }
+}
+
+pub fn Vec3::sub(self : Vec3, o : Vec3) -> Vec3 {
+  Vec3::{ x: self.x - o.x, y: self.y - o.y, z: self.z - o.z }
+}
+
+pub fn Vec3::neg(self : Vec3) -> Vec3 {
+  Vec3::{ x: -self.x, y: -self.y, z: -self.z }
+}
+
+pub fn Vec3::scale(self : Vec3, s : Double) -> Vec3 {
+  Vec3::{ x: self.x * s, y: self.y * s, z: self.z * s }
+}
+
+pub fn Vec3::dot(self : Vec3, o : Vec3) -> Double {
+  self.x * o.x + self.y * o.y + self.z * o.z
+}
+
+pub fn Vec3::cross(self : Vec3, o : Vec3) -> Vec3 {
+  Vec3::{
+    x: self.y * o.z - self.z * o.y,
+    y: self.z * o.x - self.x * o.z,
+    z: self.x * o.y - self.y * o.x,
+  }
+}
+
+pub fn Vec3::len_sq(self : Vec3) -> Double {
+  self.x * self.x + self.y * self.y + self.z * self.z
+}
+
+pub fn Vec3::len(self : Vec3) -> Double {
+  math_sqrt(self.len_sq())
+}
+
+pub fn Vec3::norm(self : Vec3) -> Vec3 {
+  let l = self.len()
+  if l > 1e-15 {
+    self.scale(1.0 / l)
+  } else {
+    Vec3::{ x: 0.0, y: 0.0, z: 0.0 }
+  }
+}
+
+pub fn Vec3::dist_sq(self : Vec3, o : Vec3) -> Double {
+  let dx = self.x - o.x
+  let dy = self.y - o.y
+  let dz = self.z - o.z
+  dx * dx + dy * dy + dz * dz
+}
+
+pub fn Vec3::dist(self : Vec3, o : Vec3) -> Double {
+  math_sqrt(self.dist_sq(o))
+}
+
+pub fn Vec3::lerp(self : Vec3, o : Vec3, t : Double) -> Vec3 {
+  Vec3::{
+    x: self.x + (o.x - self.x) * t,
+    y: self.y + (o.y - self.y) * t,
+    z: self.z + (o.z - self.z) * t,
+  }
+}
+
+pub fn Vec3::axis(self : Vec3, idx : Int) -> Double {
+  if idx == 0 {
+    self.x
+  } else if idx == 1 {
+    self.y
+  } else {
+    self.z
+  }
+}
+
+pub fn orient3d(a : Vec3, b : Vec3, c : Vec3, d : Vec3) -> Double {
+  let ad = a.sub(d)
+  let bd = b.sub(d)
+  let cd = c.sub(d)
+  ad.dot(bd.cross(cd))
+}
+
+/// Convert Z-up modeling coordinate to right-handed glTF 2.0 / Caliber Y-up coordinate.
+/// Proper rotation RotX(-90 deg), det = +1, preserves outward CCW winding and volume.
+pub fn Vec3::zup_to_yup(self : Vec3) -> Vec3 {
+  Vec3::{ x: self.x, y: self.z, z: -self.y }
+}
+
+pub val struct Aabb {
+  min_x : Double
+  min_y : Double
+  min_z : Double
+  max_x : Double
+  max_y : Double
+  max_z : Double
+}
+
+pub fn aabb_empty() -> Aabb {
+  let big = 1e30
+  Aabb::{
+    min_x: big,
+    min_y: big,
+    min_z: big,
+    max_x: -big,
+    max_y: -big,
+    max_z: -big,
+  }
+}
+
+pub fn aabb_from_pts(a : Vec3, b : Vec3) -> Aabb {
+  Aabb::{
+    min_x: min_d(a.x, b.x),
+    min_y: min_d(a.y, b.y),
+    min_z: min_d(a.z, b.z),
+    max_x: max_d(a.x, b.x),
+    max_y: max_d(a.y, b.y),
+    max_z: max_d(a.z, b.z),
+  }
+}
+
+pub fn Aabb::is_empty(self : Aabb) -> Bool {
+  self.min_x > self.max_x || self.min_y > self.max_y || self.min_z > self.max_z
+}
+
+pub fn Aabb::include_pt(self : Aabb, p : Vec3) -> Aabb {
+  Aabb::{
+    min_x: min_d(self.min_x, p.x),
+    min_y: min_d(self.min_y, p.y),
+    min_z: min_d(self.min_z, p.z),
+    max_x: max_d(self.max_x, p.x),
+    max_y: max_d(self.max_y, p.y),
+    max_z: max_d(self.max_z, p.z),
+  }
+}
+
+pub fn Aabb::union(self : Aabb, o : Aabb) -> Aabb {
+  Aabb::{
+    min_x: min_d(self.min_x, o.min_x),
+    min_y: min_d(self.min_y, o.min_y),
+    min_z: min_d(self.min_z, o.min_z),
+    max_x: max_d(self.max_x, o.max_x),
+    max_y: max_d(self.max_y, o.max_y),
+    max_z: max_d(self.max_z, o.max_z),
+  }
+}
+
+pub fn Aabb::pad(self : Aabb, e : Double) -> Aabb {
+  Aabb::{
+    min_x: self.min_x - e,
+    min_y: self.min_y - e,
+    min_z: self.min_z - e,
+    max_x: self.max_x + e,
+    max_y: self.max_y + e,
+    max_z: self.max_z + e,
+  }
+}
+
+pub fn Aabb::overlaps(self : Aabb, o : Aabb, eps : Double) -> Bool {
+  self.min_x <= o.max_x + eps &&
+  self.max_x + eps >= o.min_x &&
+  self.min_y <= o.max_y + eps &&
+  self.max_y + eps >= o.min_y &&
+  self.min_z <= o.max_z + eps &&
+  self.max_z + eps >= o.min_z
+}
+
+pub fn Aabb::center(self : Aabb) -> Vec3 {
+  Vec3::{
+    x: (self.min_x + self.max_x) * 0.5,
+    y: (self.min_y + self.max_y) * 0.5,
+    z: (self.min_z + self.max_z) * 0.5,
+  }
+}
+
+pub fn Aabb::size(self : Aabb) -> Vec3 {
+  if self.is_empty() {
+    vec3_zero()
+  } else {
+    Vec3::{
+      x: self.max_x - self.min_x,
+      y: self.max_y - self.min_y,
+      z: self.max_z - self.min_z,
+    }
+  }
+}
+
+pub fn Aabb::dist_sq_to_point(self : Aabb, p : Vec3) -> Double {
+  let dx = if p.x < self.min_x {
+    self.min_x - p.x
+  } else if p.x > self.max_x {
+    p.x - self.max_x
+  } else {
+    0.0
+  }
+  let dy = if p.y < self.min_y {
+    self.min_y - p.y
+  } else if p.y > self.max_y {
+    p.y - self.max_y
+  } else {
+    0.0
+  }
+  let dz = if p.z < self.min_z {
+    self.min_z - p.z
+  } else if p.z > self.max_z {
+    p.z - self.max_z
+  } else {
+    0.0
+  }
+  dx * dx + dy * dy + dz * dz
+}
+
+pub fn Aabb::dist_sq_to_aabb(self : Aabb, o : Aabb) -> Double {
+  let dx = if self.max_x < o.min_x {
+    o.min_x - self.max_x
+  } else if o.max_x < self.min_x {
+    self.min_x - o.max_x
+  } else {
+    0.0
+  }
+  let dy = if self.max_y < o.min_y {
+    o.min_y - self.max_y
+  } else if o.max_y < self.min_y {
+    self.min_y - o.max_y
+  } else {
+    0.0
+  }
+  let dz = if self.max_z < o.min_z {
+    o.min_z - self.max_z
+  } else if o.max_z < self.min_z {
+    self.min_z - o.max_z
+  } else {
+    0.0
+  }
+  dx * dx + dy * dy + dz * dz
+}
+
+/// Row-major 4x4 affine transformation matrix in Double precision.
+pub struct Mat4 {
+  m : Array[Double]
+}
+
+pub fn mat4_identity() -> Mat4 {
+  Mat4::{
+    m: [
+      1.0, 0.0, 0.0, 0.0,
+      0.0, 1.0, 0.0, 0.0,
+      0.0, 0.0, 1.0, 0.0,
+      0.0, 0.0, 0.0, 1.0,
+    ],
+  }
+}
+
+pub fn mat4_translate(x : Double, y : Double, z : Double) -> Mat4 {
+  Mat4::{
+    m: [
+      1.0, 0.0, 0.0, x,
+      0.0, 1.0, 0.0, y,
+      0.0, 0.0, 1.0, z,
+      0.0, 0.0, 0.0, 1.0,
+    ],
+  }
+}
+
+pub fn mat4_scale(sx : Double, sy : Double, sz : Double) -> Mat4 {
+  Mat4::{
+    m: [
+      sx, 0.0, 0.0, 0.0,
+      0.0, sy, 0.0, 0.0,
+      0.0, 0.0, sz, 0.0,
+      0.0, 0.0, 0.0, 1.0,
+    ],
+  }
+}
+
+pub fn mat4_rot_x(deg : Double) -> Mat4 {
+  let r = deg * DEG2RAD
+  let c = math_cos(r)
+  let s = math_sin(r)
+  Mat4::{
+    m: [
+      1.0, 0.0, 0.0, 0.0,
+      0.0, c, -s, 0.0,
+      0.0, s, c, 0.0,
+      0.0, 0.0, 0.0, 1.0,
+    ],
+  }
+}
+
+pub fn mat4_rot_y(deg : Double) -> Mat4 {
+  let r = deg * DEG2RAD
+  let c = math_cos(r)
+  let s = math_sin(r)
+  Mat4::{
+    m: [
+      c, 0.0, s, 0.0,
+      0.0, 1.0, 0.0, 0.0,
+      -s, 0.0, c, 0.0,
+      0.0, 0.0, 0.0, 1.0,
+    ],
+  }
+}
+
+pub fn mat4_rot_z(deg : Double) -> Mat4 {
+  let r = deg * DEG2RAD
+  let c = math_cos(r)
+  let s = math_sin(r)
+  Mat4::{
+    m: [
+      c, -s, 0.0, 0.0,
+      s, c, 0.0, 0.0,
+      0.0, 0.0, 1.0, 0.0,
+      0.0, 0.0, 0.0, 1.0,
+    ],
+  }
+}
+
+pub fn Mat4::mul(self : Mat4, o : Mat4) -> Mat4 {
+  let out = Array::make(16, 0.0)
+  for r in 0..<4 {
+    for c in 0..<4 {
+      let mut sum = 0.0
+      for k in 0..<4 {
+        sum = sum + self.m[r * 4 + k] * o.m[k * 4 + c]
+      }
+      out[r * 4 + c] = sum
+    }
+  }
+  Mat4::{ m: out }
+}
+
+pub fn Mat4::apply_point(self : Mat4, p : Vec3) -> Vec3 {
+  let m = self.m
+  Vec3::{
+    x: m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3],
+    y: m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
+    z: m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11],
+  }
+}
+
+pub fn Mat4::det3(self : Mat4) -> Double {
+  let m = self.m
+  m[0] * (m[5] * m[10] - m[6] * m[9]) -
+  m[1] * (m[4] * m[10] - m[6] * m[8]) +
+  m[2] * (m[4] * m[9] - m[5] * m[8])
+}

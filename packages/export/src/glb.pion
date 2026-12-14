@@ -1,0 +1,379 @@
+///| Standard glTF 2.0 Binary (.glb) exporter tailored for Caliber (Filament gltfio) & general 3D engines.
+///| - Right-handed Y-up conversion (proper rotation RotX(-90 deg), det=+1, preserves CCW winding)
+///| - Preserves named multi-part node hierarchy & local pivots
+///| - Crease-angle-aware smooth/hard normals + triplanar world-scale UVs
+///| - PBR metallicRoughness + emissive factors, strict accessor min/max bounds
+
+import "geom"
+
+fn json_str_glb(s : String) -> String {
+  let sb = StringBuilder::with_capacity(s.length() + 4)
+  sb.write_string("\"")
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 34 {
+      sb.write_string("\\\"")
+    } else if c == 92 {
+      sb.write_string("\\\\")
+    } else if c == 10 {
+      sb.write_string("\\n")
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.write_string("\"")
+  sb.to_string()
+}
+
+fn fmt_f(v : Double) -> String {
+  let r = math_round(v * 1000000.0) / 1000000.0
+  let clean = if math_abs(r) < 1e-12 { 0.0 } else { r }
+  clean.to_string()
+}
+
+struct GlbBufferView {
+  byte_offset : Int
+  byte_length : Int
+  target : Int // 34962 ARRAY_BUFFER, 34963 ELEMENT_ARRAY_BUFFER
+}
+
+struct GlbAccessor {
+  buffer_view : Int
+  component_type : Int // 5126 FLOAT, 5125 UNSIGNED_INT
+  count : Int
+  ty : String // "SCALAR", "VEC2", "VEC3"
+  has_minmax : Bool
+  min_x : Double
+  min_y : Double
+  min_z : Double
+  max_x : Double
+  max_y : Double
+  max_z : Double
+}
+
+struct GlbPrim {
+  pos_acc : Int
+  norm_acc : Int
+  uv_acc : Int
+  idx_acc : Int
+  mat_idx : Int
+}
+
+struct GlbMesh {
+  name : String
+  prims : Array[GlbPrim]
+}
+
+struct GlbNode {
+  name : String
+  mesh_idx : Int
+  tx : Double
+  ty : Double
+  tz : Double
+}
+
+fn ensure_global_mat(mats : Array[geom::Material], m : geom::Material) -> Int {
+  for i in 0..<mats.length() {
+    let e = mats[i]
+    if e.name == m.name &&
+      math_abs(e.r - m.r) < 1e-5 &&
+      math_abs(e.g - m.g) < 1e-5 &&
+      math_abs(e.b - m.b) < 1e-5 &&
+      math_abs(e.metallic - m.metallic) < 1e-5 &&
+      math_abs(e.roughness - m.roughness) < 1e-5 &&
+      math_abs(e.emissive_r - m.emissive_r) < 1e-5 &&
+      math_abs(e.emissive_g - m.emissive_g) < 1e-5 &&
+      math_abs(e.emissive_b - m.emissive_b) < 1e-5 {
+      return i
+    }
+  }
+  let idx = mats.length()
+  mats.push(m)
+  idx
+}
+
+/// Export a Scene (one or more named Parts) to a valid glTF 2.0 .glb byte buffer.
+/// `to_yup = true` converts Z-up modeling coordinates to standard glTF / Caliber Y-up.
+/// `crease_deg` controls sharp vs smooth shading normals (default 35.0 deg).
+pub fn export_scene_glb(
+  scene : geom::Scene,
+  to_yup : Bool,
+  crease_deg : Double,
+  approximate : Bool,
+) -> Bytes {
+  let bin = binbuf_new(16384)
+  let bvs : Array[GlbBufferView] = []
+  let accs : Array[GlbAccessor] = []
+  let mats : Array[geom::Material] = []
+  let meshes : Array[GlbMesh] = []
+  let nodes : Array[GlbNode] = []
+  let mut total_tris = 0
+
+  for pi in 0..<scene.parts.length() {
+    let part = scene.parts[pi]
+    if !part.visible || part.mesh.tri_count() == 0 {
+      continue
+    }
+    total_tris = total_tris + part.mesh.tri_count()
+    // Shift vertices by -pivot so each node carries its true local pivot translation!
+    let piv = part.pivot
+    let local_mesh = geom::op_move(part.mesh, -piv.x, -piv.y, -piv.z)
+    let rm = geom::build_render_mesh(local_mesh, crease_deg, to_yup)
+    let nv = rm.px.length()
+    if nv == 0 || rm.mat_ranges.length() == 0 {
+      continue
+    }
+    // 1. Write POSITION buffer view & accessor
+    bin.pad4(0)
+    let pos_off = bin.len()
+    let mut min_x = 1e30
+    let mut min_y = 1e30
+    let mut min_z = 1e30
+    let mut max_x = -1e30
+    let mut max_y = -1e30
+    let mut max_z = -1e30
+    for i in 0..<nv {
+      let x = rm.px[i]
+      let y = rm.py[i]
+      let z = rm.pz[i]
+      if x < min_x { min_x = x }
+      if y < min_y { min_y = y }
+      if z < min_z { min_z = z }
+      if x > max_x { max_x = x }
+      if y > max_y { max_y = y }
+      if z > max_z { max_z = z }
+      bin.push_f32_le(x)
+      bin.push_f32_le(y)
+      bin.push_f32_le(z)
+    }
+    let pos_bv = bvs.length()
+    bvs.push(GlbBufferView::{ byte_offset: pos_off, byte_length: nv * 12, target: 34962 })
+    let pos_acc = accs.length()
+    accs.push(GlbAccessor::{
+      buffer_view: pos_bv,
+      component_type: 5126,
+      count: nv,
+      ty: "VEC3",
+      has_minmax: true,
+      min_x, min_y, min_z,
+      max_x, max_y, max_z,
+    })
+
+    // 2. Write NORMAL buffer view & accessor
+    bin.pad4(0)
+    let norm_off = bin.len()
+    for i in 0..<nv {
+      bin.push_f32_le(rm.nx[i])
+      bin.push_f32_le(rm.ny[i])
+      bin.push_f32_le(rm.nz[i])
+    }
+    let norm_bv = bvs.length()
+    bvs.push(GlbBufferView::{ byte_offset: norm_off, byte_length: nv * 12, target: 34962 })
+    let norm_acc = accs.length()
+    accs.push(GlbAccessor::{
+      buffer_view: norm_bv,
+      component_type: 5126,
+      count: nv,
+      ty: "VEC3",
+      has_minmax: false,
+      min_x: 0.0, min_y: 0.0, min_z: 0.0,
+      max_x: 0.0, max_y: 0.0, max_z: 0.0,
+    })
+
+    // 3. Write TEXCOORD_0 buffer view & accessor
+    bin.pad4(0)
+    let uv_off = bin.len()
+    for i in 0..<nv {
+      bin.push_f32_le(rm.u[i])
+      bin.push_f32_le(rm.v[i])
+    }
+    let uv_bv = bvs.length()
+    bvs.push(GlbBufferView::{ byte_offset: uv_off, byte_length: nv * 8, target: 34962 })
+    let uv_acc = accs.length()
+    accs.push(GlbAccessor::{
+      buffer_view: uv_bv,
+      component_type: 5126,
+      count: nv,
+      ty: "VEC2",
+      has_minmax: false,
+      min_x: 0.0, min_y: 0.0, min_z: 0.0,
+      max_x: 0.0, max_y: 0.0, max_z: 0.0,
+    })
+
+    // 4. Write one primitive per material range
+    let prims : Array[GlbPrim] = []
+    for r in 0..<rm.mat_ranges.length() {
+      let (local_mid, idx_start, idx_count) = rm.mat_ranges[r]
+      if idx_count == 0 { continue }
+      bin.pad4(0)
+      let idx_off = bin.len()
+      for k in idx_start..<(idx_start + idx_count) {
+        bin.push_u32_le(rm.indices[k])
+      }
+      let idx_bv = bvs.length()
+      bvs.push(GlbBufferView::{ byte_offset: idx_off, byte_length: idx_count * 4, target: 34963 })
+      let idx_acc = accs.length()
+      accs.push(GlbAccessor::{
+        buffer_view: idx_bv,
+        component_type: 5125,
+        count: idx_count,
+        ty: "SCALAR",
+        has_minmax: false,
+        min_x: 0.0, min_y: 0.0, min_z: 0.0,
+        max_x: 0.0, max_y: 0.0, max_z: 0.0,
+      })
+      let mat_obj = if local_mid >= 0 && local_mid < part.mesh.materials.length() {
+        part.mesh.materials[local_mid]
+      } else {
+        geom::material_default()
+      }
+      let g_mat = ensure_global_mat(mats, mat_obj)
+      prims.push(GlbPrim::{ pos_acc, norm_acc, uv_acc, idx_acc, mat_idx: g_mat })
+    }
+
+    let mesh_idx = meshes.length()
+    meshes.push(GlbMesh::{ name: part.name, prims })
+    let piv_out = if to_yup { piv.zup_to_yup() } else { piv }
+    nodes.push(GlbNode::{
+      name: part.name,
+      mesh_idx,
+      tx: piv_out.x,
+      ty: piv_out.y,
+      tz: piv_out.z,
+    })
+  }
+  bin.pad4(0)
+
+  // Serialize glTF 2.0 JSON chunk
+  let js = StringBuilder::with_capacity(4096)
+  js.write_string("{\"asset\":{\"version\":\"2.0\",\"generator\":\"chisel 0.1.0 (pure Pion)\",\"extras\":{\"total_triangles\":")
+  js.write_string(total_tris.to_string())
+  js.write_string(",\"boolean_approximate\":")
+  js.write_string(if approximate { "true" } else { "false" })
+  js.write_string("}},\"scene\":0,\"scenes\":[{\"name\":\"chisel_scene\",\"nodes\":[")
+  for i in 0..<nodes.length() {
+    if i > 0 { js.write_string(",") }
+    js.write_string(i.to_string())
+  }
+  js.write_string("]}],\"nodes\":[")
+  for i in 0..<nodes.length() {
+    if i > 0 { js.write_string(",") }
+    let nd = nodes[i]
+    js.write_string("{\"name\":")
+    js.write_string(json_str_glb(nd.name))
+    js.write_string(",\"mesh\":")
+    js.write_string(nd.mesh_idx.to_string())
+    if math_abs(nd.tx) > 1e-9 || math_abs(nd.ty) > 1e-9 || math_abs(nd.tz) > 1e-9 {
+      js.write_string(",\"translation\":[")
+      js.write_string(fmt_f(nd.tx) + "," + fmt_f(nd.ty) + "," + fmt_f(nd.tz))
+      js.write_string("]")
+    }
+    js.write_string("}")
+  }
+  js.write_string("],\"meshes\":[")
+  for i in 0..<meshes.length() {
+    if i > 0 { js.write_string(",") }
+    let ms = meshes[i]
+    js.write_string("{\"name\":")
+    js.write_string(json_str_glb(ms.name))
+    js.write_string(",\"primitives\":[")
+    for p in 0..<ms.prims.length() {
+      if p > 0 { js.write_string(",") }
+      let pr = ms.prims[p]
+      js.write_string("{\"attributes\":{\"POSITION\":")
+      js.write_string(pr.pos_acc.to_string())
+      js.write_string(",\"NORMAL\":")
+      js.write_string(pr.norm_acc.to_string())
+      js.write_string(",\"TEXCOORD_0\":")
+      js.write_string(pr.uv_acc.to_string())
+      js.write_string("},\"indices\":")
+      js.write_string(pr.idx_acc.to_string())
+      js.write_string(",\"material\":")
+      js.write_string(pr.mat_idx.to_string())
+      js.write_string("}")
+    }
+    js.write_string("]}")
+  }
+  js.write_string("],\"materials\":[")
+  for i in 0..<mats.length() {
+    if i > 0 { js.write_string(",") }
+    let m = mats[i]
+    js.write_string("{\"name\":")
+    js.write_string(json_str_glb(m.name))
+    js.write_string(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
+    js.write_string(fmt_f(m.r) + "," + fmt_f(m.g) + "," + fmt_f(m.b) + ",1.0")
+    js.write_string("],\"metallicFactor\":")
+    js.write_string(fmt_f(m.metallic))
+    js.write_string(",\"roughnessFactor\":")
+    js.write_string(fmt_f(m.roughness))
+    js.write_string("}")
+    if m.emissive_r > 1e-6 || m.emissive_g > 1e-6 || m.emissive_b > 1e-6 {
+      js.write_string(",\"emissiveFactor\":[")
+      js.write_string(fmt_f(m.emissive_r) + "," + fmt_f(m.emissive_g) + "," + fmt_f(m.emissive_b))
+      js.write_string("]")
+    }
+    js.write_string(",\"doubleSided\":false}")
+  }
+  js.write_string("],\"accessors\":[")
+  for i in 0..<accs.length() {
+    if i > 0 { js.write_string(",") }
+    let a = accs[i]
+    js.write_string("{\"bufferView\":")
+    js.write_string(a.buffer_view.to_string())
+    js.write_string(",\"componentType\":")
+    js.write_string(a.component_type.to_string())
+    js.write_string(",\"count\":")
+    js.write_string(a.count.to_string())
+    js.write_string(",\"type\":")
+    js.write_string(json_str_glb(a.ty))
+    if a.has_minmax {
+      js.write_string(",\"min\":[")
+      js.write_string(fmt_f(a.min_x) + "," + fmt_f(a.min_y) + "," + fmt_f(a.min_z))
+      js.write_string("],\"max\":[")
+      js.write_string(fmt_f(a.max_x) + "," + fmt_f(a.max_y) + "," + fmt_f(a.max_z))
+      js.write_string("]")
+    }
+    js.write_string("}")
+  }
+  js.write_string("],\"bufferViews\":[")
+  for i in 0..<bvs.length() {
+    if i > 0 { js.write_string(",") }
+    let bv = bvs[i]
+    js.write_string("{\"buffer\":0,\"byteOffset\":")
+    js.write_string(bv.byte_offset.to_string())
+    js.write_string(",\"byteLength\":")
+    js.write_string(bv.byte_length.to_string())
+    js.write_string(",\"target\":")
+    js.write_string(bv.target.to_string())
+    js.write_string("}")
+  }
+  js.write_string("],\"buffers\":[{\"byteLength\":")
+  js.write_string(bin.len().to_string())
+  js.write_string("}]}")
+
+  let json_buf = binbuf_new(js.length() + 4)
+  json_buf.push_str(js.to_string())
+  json_buf.pad4(0x20) // glTF 2.0 spec: JSON chunk padded with ASCII spaces
+
+  let total_len = 12 + 8 + json_buf.len() + 8 + bin.len()
+  let glb = binbuf_new(total_len)
+  // 12-byte GLB header
+  glb.push_u32_le(0x46546C67) // "glTF"
+  glb.push_u32_le(2)          // version 2
+  glb.push_u32_le(total_len)
+  // JSON chunk
+  glb.push_u32_le(json_buf.len())
+  glb.push_u32_le(0x4E4F534A) // "JSON"
+  glb.push_buf(json_buf)
+  // BIN chunk
+  glb.push_u32_le(bin.len())
+  glb.push_u32_le(0x004E4942) // "BIN\0"
+  glb.push_buf(bin)
+  glb.to_bytes()
+}
+
+pub fn export_mesh_glb(mesh : geom::Mesh, name : String, to_yup : Bool) -> Bytes {
+  let sc = geom::scene_new()
+  sc.add_part(geom::part_new(name, mesh))
+  export_scene_glb(sc, to_yup, 35.0, false)
+}

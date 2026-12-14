@@ -1,0 +1,139 @@
+///| Lexer for Chisel-Pipe declarative 3D modeling DSL.
+
+pub enum TokKind {
+  TIdent(String)
+  TNum(Double)
+  TStr(String)
+  TLParen
+  TRParen
+  TLBracket
+  TRBracket
+  TComma
+  TEq
+  TPipe
+  TPlus
+  TMinus
+  TStar
+  TSlash
+  TNewline
+  TSemi
+  TEof
+}
+
+pub struct Token {
+  pub kind : TokKind
+  pub line : Int
+}
+
+fn is_alpha(c : Int) -> Bool {
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn is_digit(c : Int) -> Bool {
+  c >= 48 && c <= 57
+}
+
+fn is_alnum(c : Int) -> Bool {
+  is_alpha(c) || is_digit(c)
+}
+
+pub fn lex(src : String) -> Result[Array[Token], String] {
+  let n = src.length()
+  let out : Array[Token] = Array::with_capacity(n / 3 + 16)
+  let mut i = 0
+  let mut line = 1
+  while i < n {
+    let c = src.code_unit_at(i)
+    if c == 32 || c == 9 || c == 13 {
+      i = i + 1
+      continue
+    }
+    if c == 10 {
+      out.push(Token::{ kind: TokKind::TNewline, line })
+      line = line + 1
+      i = i + 1
+      continue
+    }
+    // Comments: # ... or // ...
+    if c == 35 || (c == 47 && i + 1 < n && src.code_unit_at(i + 1) == 47) {
+      while i < n && src.code_unit_at(i) != 10 {
+        i = i + 1
+      }
+      continue
+    }
+    if c == 40 { out.push(Token::{ kind: TokKind::TLParen, line }); i = i + 1; continue }
+    if c == 41 { out.push(Token::{ kind: TokKind::TRParen, line }); i = i + 1; continue }
+    if c == 91 { out.push(Token::{ kind: TokKind::TLBracket, line }); i = i + 1; continue }
+    if c == 93 { out.push(Token::{ kind: TokKind::TRBracket, line }); i = i + 1; continue }
+    if c == 44 { out.push(Token::{ kind: TokKind::TComma, line }); i = i + 1; continue }
+    if c == 61 { out.push(Token::{ kind: TokKind::TEq, line }); i = i + 1; continue }
+    if c == 124 { out.push(Token::{ kind: TokKind::TPipe, line }); i = i + 1; continue }
+    if c == 43 { out.push(Token::{ kind: TokKind::TPlus, line }); i = i + 1; continue }
+    if c == 45 { out.push(Token::{ kind: TokKind::TMinus, line }); i = i + 1; continue }
+    if c == 42 { out.push(Token::{ kind: TokKind::TStar, line }); i = i + 1; continue }
+    if c == 47 { out.push(Token::{ kind: TokKind::TSlash, line }); i = i + 1; continue }
+    if c == 59 { out.push(Token::{ kind: TokKind::TSemi, line }); i = i + 1; continue }
+    // String literal
+    if c == 34 || c == 39 {
+      let quote = c
+      i = i + 1
+      let sb = StringBuilder::with_capacity(32)
+      let mut closed = false
+      while i < n {
+        let ch = src.code_unit_at(i)
+        if ch == quote {
+          i = i + 1
+          closed = true
+          break
+        }
+        if ch == 92 && i + 1 < n {
+          i = i + 1
+          let esc = src.code_unit_at(i)
+          if esc == 110 { sb.write_byte((10).to_byte()) }
+          else if esc == 116 { sb.write_byte((9).to_byte()) }
+          else { sb.write_byte(esc.to_byte()) }
+          i = i + 1
+          continue
+        }
+        if ch == 10 { line = line + 1 }
+        sb.write_byte(ch.to_byte())
+        i = i + 1
+      }
+      if !closed {
+        return Err("line " + line.to_string() + ": unterminated string literal")
+      }
+      out.push(Token::{ kind: TokKind::TStr(sb.to_string()), line })
+      continue
+    }
+    // Number literal
+    if is_digit(c) || (c == 46 && i + 1 < n && is_digit(src.code_unit_at(i + 1))) {
+      let start = i
+      while i < n && is_digit(src.code_unit_at(i)) { i = i + 1 }
+      if i < n && src.code_unit_at(i) == 46 {
+        i = i + 1
+        while i < n && is_digit(src.code_unit_at(i)) { i = i + 1 }
+      }
+      if i < n && (src.code_unit_at(i) == 101 || src.code_unit_at(i) == 69) {
+        i = i + 1
+        if i < n && (src.code_unit_at(i) == 43 || src.code_unit_at(i) == 45) { i = i + 1 }
+        while i < n && is_digit(src.code_unit_at(i)) { i = i + 1 }
+      }
+      let slice = src.slice(start, i)
+      match slice.to_double() {
+        Some(v) => out.push(Token::{ kind: TokKind::TNum(v), line })
+        None => return Err("line " + line.to_string() + ": invalid number `" + slice + "`")
+      }
+      continue
+    }
+    // Identifier
+    if is_alpha(c) {
+      let start = i
+      while i < n && is_alnum(src.code_unit_at(i)) { i = i + 1 }
+      out.push(Token::{ kind: TokKind::TIdent(src.slice(start, i)), line })
+      continue
+    }
+    return Err("line " + line.to_string() + ": unexpected character code " + c.to_string())
+  }
+  out.push(Token::{ kind: TokKind::TEof, line })
+  Ok(out)
+}

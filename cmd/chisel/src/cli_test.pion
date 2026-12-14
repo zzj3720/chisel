@@ -1,0 +1,15 @@
+///| Tests for JSON parser and MCP JSON-RPC 2.0 protocol handlers.
+
+test "json parser handles nested objects, arrays, escapes, and numbers" {
+  let raw = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"eval\",\"arguments\":{\"code\":\"a = box(1,2,3)\\nb = cyl(0.5,1)\",\"strict\":true}}}"
+  let v = match json_parse(raw) {
+    Ok(x) => x
+    Err(e) => panic("json parse failed: " + e)
+  }
+  debug_assert(j_str(j_get(v, "method"), "") == "tools/call", "method parsed")
+  debug_assert(j_stringify_id(j_get(v, "id")) == "42", "id=42")
+  let params = j_get(v, "params").unwrap_or(JVal::JNull)
+  let args = j_get(params, "arguments").unwrap_or(JVal::JNull)
+  debug_assert(j_bool(j_get(args, "strict"), false), "strict=true")
+  debug_assert(j_str(j_get(args, "code"), "").contains("\n"), "escaped newline decoded")
+}

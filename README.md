@@ -1,0 +1,96 @@
+# Chisel
+
+**A ~1.0 MB pure-Pion, zero-dependency, Agent-First 3D hard-surface modeling engine — CLI, MCP Server, and embeddable Pion geometry kernel for [Caliber](https://github.com/zzj3720/caliber).**
+
+Chisel replaces brittle headless Blender (`bpy`) scripting for hard-surface game props, mechanical assemblies, and level blockouts with a single native Pion binary (~1.0 MB, ~8.5 MB peak RSS, zero GPU required for previews):
+
+- **Pure Pion, Zero External C/Rust Dependencies**: Double-precision SoA polyhedral mesh kernel, BVH acceleration, exact manifold CSG booleans, polyhedral bevel/fillet, constant-thickness shell, 2D concave extrude & lathe revolve, crease-aware normal splitting & box UV generation, glTF 2.0 `.glb` / `.obj` / `.stl` / Jolt collider export, and pure-CPU 4-view studio PNG renderer with RFC 1951 LZ77 Deflate compression.
+- **Built for AI Agents (`Chisel-Pipe` DSL + MCP)**: Compact declarative pipe syntax (`box(4, 2, 0.4) | bevel(vertical, 0.25, segs=3) | cut(cyl(0.5, 1))`), semantic edge/face selectors, transactional rollback on non-watertight booleans, checkpoints/undo, and a 4-tool stdio MCP server (`eval`, `inspect`, `tx`, `export`).
+- **Built for Caliber**: Exports standard right-handed Y-up glTF 2.0 `.glb` preserving named multi-part node hierarchies, explicit local pivots, PBR metallic-roughness + emissive factors, crease-aware normals, and AABB + 3D convex hull collider JSON — and its `packages/geom`, `packages/inspect`, `packages/export`, and `packages/preview` libraries can be imported directly from any Pion `pion.toml`.
+
+## Measured Performance (Apple M2 Max, arm64)
+
+Benchmark: 3-segment filleted 5-hole steel flange (`chisel bench`, strict manifold mode):
+
+| Metric | Value |
+| --- | ---: |
+| Single-binary native size | **~1.0 MB** (stripped ~950 KB) |
+| Peak memory RSS | **8.5 MB** |
+| Cold eval + 5-hole strict CSG + topology audit + GLB export | **~22 ms** |
+| 800×600 4-view CPU studio PNG (SSAO-lite + outlines + Deflate) | **~21 ms** (~32 KB PNG) |
+| End-to-end wall clock (launch → CSG → audit → GLB → quad PNG) | **~43 ms** |
+
+## Architecture
+
+```
+packages/
+  geom/      SoA double-precision Mesh, BVH, watertight primitives, CSG booleans, bevel, shell, ops, UVs
+  inspect/   Topology audit (watertight/manifold/genus/volume), pairwise assembly contact graph, 3D clearance, Z-section
+  export/    glTF 2.0 .glb (Y-up, PBR, named nodes & local pivots), .obj, binary .stl, 3D convex hull colliders
+  preview/   Zero-GPU CPU studio rasterizer (quad/iso/front/right/top) + pure-Pion Deflate PNG encoder
+  dsl/       Chisel-Pipe lexer, parser, transactional evaluator (snapshots, rollback, checkpoints, undo)
+cmd/
+  chisel/    Single-binary native CLI + JSON-RPC 2.0 stdio MCP server
+```
+
+## Quick Start
+
+```sh
+# Type-check & run all 18 workspace tests (requires Pion toolchain, default ~/pionws/pion-14a5a63)
+./scripts/pion.sh check .
+./scripts/pion.sh test --json .
+
+# Build single-binary native executable
+./scripts/pion.sh build --release --package chisel -o out/chisel .
+
+# Run self-benchmark
+./out/chisel bench
+
+# Evaluate a Chisel-Pipe script -> strict lint + GLB + colliders + 4-view PNG
+./out/chisel eval --strict --critique \
+  --out out/vault_lock.glb \
+  --colliders out/vault_lock.colliders.json \
+  --render out/vault_lock_quad.png \
+  examples/vault_lock.chisel
+
+# Print compact DSL reference (~500 tokens) for AI agents
+./out/chisel spec
+
+# Run JSON-RPC 2.0 stdio MCP server
+./out/chisel mcp
+```
+
+## Example: Multi-Part Mechanical Vault Lock (`examples/vault_lock.chisel`)
+
+```text
+_bolt_slot = box(1.2, 0.44, 0.44) | move(0.9, 0.0, 0.05)
+_dial_pocket = cyl(0.56, 0.22, segs=32) | move(-0.25, 0.0, 0.41)
+
+housing = box(2.4, 1.6, 0.8)
+  | bevel(vertical, 0.16, segs=3)
+  | cut(_bolt_slot)
+  | cut(_dial_pocket)
+  | cut(cyl(0.08, 1.2, segs=16), at=[(-0.98,-0.58,0), (-0.98,0.58,0), (0.98,-0.58,0), (0.98,0.58,0)])
+  | mat("gunmetal_cnc", color=(0.24, 0.27, 0.31), metallic=0.82, roughness=0.34)
+
+deadbolt = box(1.1, 0.38, 0.38)
+  | bevel(all, 0.04)
+  | move(1.05, 0.0, 0.05)
+  | pivot(0.5, 0.0, 0.05)
+  | mat("machined_brass", color=(0.86, 0.67, 0.28), metallic=0.92, roughness=0.24)
+```
+
+## Using Chisel Directly as a Pion Library in Caliber
+
+Add `chisel` packages as path or git dependencies in `pion.toml`:
+
+```toml
+[dependencies]
+geom = { git = "https://github.com/zzj3720/chisel.git", subdir = "packages/geom" }
+inspect = { git = "https://github.com/zzj3720/chisel.git", subdir = "packages/inspect" }
+export = { git = "https://github.com/zzj3720/chisel.git", subdir = "packages/export" }
+```
+
+## License
+
+MIT

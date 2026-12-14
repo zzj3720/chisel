@@ -1,0 +1,268 @@
+///| Zero-dependency pure-Pion PNG encoder with Sub scanline filter + RFC 1951 Fixed-Huffman LZ77 Deflate.
+
+fn crc32_table() -> Array[Int] {
+  let tbl : Array[Int] = Array::with_capacity(256)
+  for n in 0..<256 {
+    let mut c = n
+    for _ in 0..<8 {
+      if (c & 1) != 0 {
+        // Logical right shift for unsigned 32-bit CRC32 polynomial 0xEDB88320
+        let shifted = (c >> 1) & 0x7FFFFFFF
+        c = shifted ^ 0xEDB88320
+      } else {
+        c = (c >> 1) & 0x7FFFFFFF
+      }
+    }
+    tbl.push(c)
+  }
+  tbl
+}
+
+fn crc32_chunk(tbl : Array[Int], tag : String, data : Array[Byte]) -> Int {
+  let mut c = -1 // 0xFFFFFFFF
+  for i in 0..<4 {
+    let b = tag.code_unit_at(i) & 0xFF
+    let idx = (c ^ b) & 0xFF
+    c = ((c >> 8) & 0x00FFFFFF) ^ tbl[idx]
+  }
+  for i in 0..<data.length() {
+    let b = data[i].to_int() & 0xFF
+    let idx = (c ^ b) & 0xFF
+    c = ((c >> 8) & 0x00FFFFFF) ^ tbl[idx]
+  }
+  c ^ -1
+}
+
+fn adler32(data : Array[Byte]) -> Int {
+  let mut s1 = 1
+  let mut s2 = 0
+  let n = data.length()
+  for i in 0..<n {
+    s1 = s1 + (data[i].to_int() & 0xFF)
+    if s1 >= 65521 { s1 = s1 - 65521 }
+    s2 = s2 + s1
+    if s2 >= 65521 { s2 = s2 - 65521 }
+  }
+  (s2 << 16) | s1
+}
+
+struct BitWriter {
+  out : Array[Byte]
+  mut buf : Int
+  mut nbits : Int
+}
+
+fn bw_new(cap : Int) -> BitWriter {
+  BitWriter::{ out: Array::with_capacity(cap), buf: 0, nbits: 0 }
+}
+
+fn bw_put(self : BitWriter, v : Int, bits : Int) -> Unit {
+  self.buf = self.buf | ((v & ((1 << bits) - 1)) << self.nbits)
+  self.nbits = self.nbits + bits
+  while self.nbits >= 8 {
+    self.out.push((self.buf & 0xFF).to_byte())
+    self.buf = (self.buf >> 8) & 0x00FFFFFF
+    self.nbits = self.nbits - 8
+  }
+}
+
+fn bw_put_rev(self : BitWriter, code : Int, bits : Int) -> Unit {
+  let mut rev = 0
+  let mut c = code
+  for _ in 0..<bits {
+    rev = (rev << 1) | (c & 1)
+    c = c >> 1
+  }
+  bw_put(self, rev, bits)
+}
+
+fn bw_flush(self : BitWriter) -> Unit {
+  if self.nbits > 0 {
+    self.out.push((self.buf & 0xFF).to_byte())
+    self.buf = 0
+    self.nbits = 0
+  }
+}
+
+fn emit_fixed_lit(bw : BitWriter, sym : Int) -> Unit {
+  if sym <= 143 {
+    bw_put_rev(bw, 0x30 + sym, 8)
+  } else if sym <= 255 {
+    bw_put_rev(bw, 0x190 + (sym - 144), 9)
+  } else if sym <= 279 {
+    bw_put_rev(bw, sym - 256, 7)
+  } else {
+    bw_put_rev(bw, 0xC0 + (sym - 280), 8)
+  }
+}
+
+fn emit_fixed_match(bw : BitWriter, length : Int, dist : Int) -> Unit {
+  // RFC 1951 length base/extra tables
+  let len_base : Array[Int] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+  ]
+  let len_extra : Array[Int] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+  ]
+  let mut li = 28
+  if length < 258 {
+    li = 0
+    while li < 27 && length >= len_base[li + 1] {
+      li = li + 1
+    }
+  }
+  emit_fixed_lit(bw, 257 + li)
+  if len_extra[li] > 0 {
+    bw_put(bw, length - len_base[li], len_extra[li])
+  }
+  // RFC 1951 distance base/extra tables
+  let dist_base : Array[Int] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+  ]
+  let dist_extra : Array[Int] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+  ]
+  let mut di = 0
+  while di < 29 && dist >= dist_base[di + 1] {
+    di = di + 1
+  }
+  bw_put_rev(bw, di, 5)
+  if dist_extra[di] > 0 {
+    bw_put(bw, dist - dist_base[di], dist_extra[di])
+  }
+}
+
+/// Fast single-pass LZ77 + RFC 1951 Fixed-Huffman zlib stream encoder.
+fn zlib_compress_fast(raw : Array[Byte]) -> Array[Byte] {
+  let n = raw.length()
+  let bw = bw_new(n / 4 + 64)
+  // zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits)
+  bw.out.push((0x78).to_byte())
+  bw.out.push((0x01).to_byte())
+  // Deflate block header: BFINAL=1, BTYPE=01 (fixed Huffman) -> 3 bits: 1, 1, 0 -> value 3
+  bw_put(bw, 3, 3)
+
+  let hash_sz = 16384
+  let hash_mask = hash_sz - 1
+  let head : Array[Int] = Array::make(hash_sz, -1)
+  let mut i = 0
+  while i < n {
+    let mut best_len = 0
+    let mut best_dist = 0
+    if i + 3 <= n {
+      let b0 = raw[i].to_int() & 0xFF
+      let b1 = raw[i + 1].to_int() & 0xFF
+      let b2 = raw[i + 2].to_int() & 0xFF
+      let h = ((b0 << 10) ^ (b1 << 5) ^ b2) & hash_mask
+      let prev = head[h]
+      head[h] = i
+      if prev >= 0 {
+        let dist = i - prev
+        if dist > 0 && dist <= 32768 {
+          let max_l = if n - i < 258 { n - i } else { 258 }
+          let mut l = 0
+          while l < max_l && raw[prev + l] == raw[i + l] {
+            l = l + 1
+          }
+          if l >= 3 {
+            best_len = l
+            best_dist = dist
+          }
+        }
+      }
+    }
+    if best_len >= 3 {
+      emit_fixed_match(bw, best_len, best_dist)
+      // Update hash for skipped bytes (up to 4 positions to keep speed high)
+      let step_limit = if best_len < 4 { best_len } else { 4 }
+      for k in 1..<step_limit {
+        let p = i + k
+        if p + 3 <= n {
+          let h = (((raw[p].to_int() & 0xFF) << 10) ^
+            ((raw[p + 1].to_int() & 0xFF) << 5) ^
+            (raw[p + 2].to_int() & 0xFF)) & hash_mask
+          head[h] = p
+        }
+      }
+      i = i + best_len
+    } else {
+      emit_fixed_lit(bw, raw[i].to_int() & 0xFF)
+      i = i + 1
+    }
+  }
+  // End-of-block symbol 256
+  emit_fixed_lit(bw, 256)
+  bw_flush(bw)
+  // 4-byte big-endian Adler-32 checksum
+  let ad = adler32(raw)
+  bw.out.push(((ad >> 24) & 0xFF).to_byte())
+  bw.out.push(((ad >> 16) & 0xFF).to_byte())
+  bw.out.push(((ad >> 8) & 0xFF).to_byte())
+  bw.out.push((ad & 0xFF).to_byte())
+  bw.out
+}
+
+fn push_u32_be(out : Array[Byte], v : Int) -> Unit {
+  out.push(((v >> 24) & 0xFF).to_byte())
+  out.push(((v >> 16) & 0xFF).to_byte())
+  out.push(((v >> 8) & 0xFF).to_byte())
+  out.push((v & 0xFF).to_byte())
+}
+
+fn push_chunk(out : Array[Byte], tbl : Array[Int], tag : String, data : Array[Byte]) -> Unit {
+  push_u32_be(out, data.length())
+  for i in 0..<4 {
+    out.push(tag.code_unit_at(i).to_byte())
+  }
+  for i in 0..<data.length() {
+    out.push(data[i])
+  }
+  let crc = crc32_chunk(tbl, tag, data)
+  push_u32_be(out, crc)
+}
+
+/// Encode RGB24 framebuffer (`w * h * 3` bytes, row-major top-to-bottom) as a compressed PNG.
+pub fn encode_png_rgb(w : Int, h : Int, rgb : Array[Byte]) -> Bytes {
+  let tbl = crc32_table()
+  let stride = w * 3
+  // Apply PNG Sub filter (filter byte = 1) per scanline for great compression on studio gradients & flat faces
+  let raw : Array[Byte] = Array::with_capacity(h * (1 + stride))
+  for y in 0..<h {
+    raw.push((1).to_byte())
+    let row_off = y * stride
+    for x in 0..<stride {
+      let cur = rgb[row_off + x].to_int() & 0xFF
+      let left = if x >= 3 { rgb[row_off + x - 3].to_int() & 0xFF } else { 0 }
+      raw.push(((cur - left) & 0xFF).to_byte())
+    }
+  }
+  let compressed = zlib_compress_fast(raw)
+  let png : Array[Byte] = Array::with_capacity(compressed.length() + 128)
+  // PNG 8-byte signature
+  let sig : Array[Int] = [137, 80, 78, 71, 13, 10, 26, 10]
+  for i in 0..<8 { png.push(sig[i].to_byte()) }
+  // IHDR chunk
+  let ihdr : Array[Byte] = Array::with_capacity(13)
+  push_u32_be(ihdr, w)
+  push_u32_be(ihdr, h)
+  ihdr.push((8).to_byte()) // bit depth 8
+  ihdr.push((2).to_byte()) // color type 2 = RGB
+  ihdr.push((0).to_byte()) // compression 0
+  ihdr.push((0).to_byte()) // filter 0
+  ihdr.push((0).to_byte()) // interlace 0
+  push_chunk(png, tbl, "IHDR", ihdr)
+  // IDAT chunk
+  push_chunk(png, tbl, "IDAT", compressed)
+  // IEND chunk
+  let empty : Array[Byte] = []
+  push_chunk(png, tbl, "IEND", empty)
+  let out = Bytes::new(png.length())
+  for i in 0..<png.length() {
+    out[i] = png[i]
+  }
+  out
+}

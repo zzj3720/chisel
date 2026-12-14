@@ -1,0 +1,449 @@
+///| Closed, guaranteed-watertight manifold 3D primitives (Z-up, centered at origin).
+
+/// Box centered at origin with dimensions (w along X, d along Y, h along Z).
+pub fn prim_box(w : Double, d : Double, h : Double) -> Mesh {
+  let m = mesh_new()
+  let hx = max_d(math_abs(w), 1e-6) * 0.5
+  let hy = max_d(math_abs(d), 1e-6) * 0.5
+  let hz = max_d(math_abs(h), 1e-6) * 0.5
+  let v0 = m.add_vert(-hx, -hy, -hz)
+  let v1 = m.add_vert(hx, -hy, -hz)
+  let v2 = m.add_vert(hx, hy, -hz)
+  let v3 = m.add_vert(-hx, hy, -hz)
+  let v4 = m.add_vert(-hx, -hy, hz)
+  let v5 = m.add_vert(hx, -hy, hz)
+  let v6 = m.add_vert(hx, hy, hz)
+  let v7 = m.add_vert(-hx, hy, hz)
+  // -Z bottom (group 0)
+  m.add_quad(v0, v3, v2, v1, 0, 0)
+  // +Z top (group 1)
+  m.add_quad(v4, v5, v6, v7, 0, 1)
+  // -Y front (group 2)
+  m.add_quad(v0, v1, v5, v4, 0, 2)
+  // +Y back (group 3)
+  m.add_quad(v2, v3, v7, v6, 0, 3)
+  // -X left (group 4)
+  m.add_quad(v3, v0, v4, v7, 0, 4)
+  // +X right (group 5)
+  m.add_quad(v1, v2, v6, v5, 0, 5)
+  m
+}
+
+/// Cylinder / frustum centered at origin along Z axis.
+pub fn prim_cyl_r(r_bot : Double, r_top : Double, height : Double, segs : Int) -> Mesh {
+  let n = max_i(segs, 3)
+  let hz = max_d(math_abs(height), 1e-6) * 0.5
+  let rb = max_d(r_bot, 0.0)
+  let rt = max_d(r_top, 0.0)
+  let m = mesh_new()
+  if rb <= 1e-9 && rt <= 1e-9 {
+    return m
+  }
+  if rb <= 1e-9 {
+    // Inverted cone: apex at bottom (-hz), ring at top (+hz)
+    let bot_c = m.add_vert(0.0, 0.0, -hz)
+    let top_c = m.add_vert(0.0, 0.0, hz)
+    let top_ring : Array[Int] = Array::with_capacity(n)
+    for i in 0..<n {
+      let ang = TWO_PI * i.to_double() / n.to_double()
+      top_ring.push(m.add_vert(rt * math_cos(ang), rt * math_sin(ang), hz))
+    }
+    for i in 0..<n {
+      let j = (i + 1) % n
+      m.add_tri(top_c, top_ring[i], top_ring[j], 0, 1)
+      m.add_tri(bot_c, top_ring[j], top_ring[i], 0, 2)
+    }
+    return m
+  }
+  if rt <= 1e-9 {
+    // Standard cone: ring at bottom (-hz), apex at top (+hz)
+    let bot_c = m.add_vert(0.0, 0.0, -hz)
+    let top_c = m.add_vert(0.0, 0.0, hz)
+    let bot_ring : Array[Int] = Array::with_capacity(n)
+    for i in 0..<n {
+      let ang = TWO_PI * i.to_double() / n.to_double()
+      bot_ring.push(m.add_vert(rb * math_cos(ang), rb * math_sin(ang), -hz))
+    }
+    for i in 0..<n {
+      let j = (i + 1) % n
+      m.add_tri(bot_c, bot_ring[j], bot_ring[i], 0, 0)
+      m.add_tri(bot_ring[i], bot_ring[j], top_c, 0, 2)
+    }
+    return m
+  }
+  let bot_c = m.add_vert(0.0, 0.0, -hz)
+  let top_c = m.add_vert(0.0, 0.0, hz)
+  let bot_ring : Array[Int] = Array::with_capacity(n)
+  let top_ring : Array[Int] = Array::with_capacity(n)
+  for i in 0..<n {
+    let ang = TWO_PI * i.to_double() / n.to_double()
+    let c = math_cos(ang)
+    let s = math_sin(ang)
+    bot_ring.push(m.add_vert(rb * c, rb * s, -hz))
+    top_ring.push(m.add_vert(rt * c, rt * s, hz))
+  }
+  for i in 0..<n {
+    let j = (i + 1) % n
+    // Bottom cap (-Z)
+    m.add_tri(bot_c, bot_ring[j], bot_ring[i], 0, 0)
+    // Top cap (+Z)
+    m.add_tri(top_c, top_ring[i], top_ring[j], 0, 1)
+    // Side quad
+    m.add_quad(bot_ring[i], bot_ring[j], top_ring[j], top_ring[i], 0, 2)
+  }
+  m
+}
+
+pub fn prim_cyl(radius : Double, height : Double, segs : Int) -> Mesh {
+  prim_cyl_r(radius, radius, height, segs)
+}
+
+pub fn prim_cone(radius : Double, height : Double, segs : Int) -> Mesh {
+  prim_cyl_r(radius, 0.0, height, segs)
+}
+
+pub fn prim_prism(sides : Int, radius : Double, height : Double) -> Mesh {
+  prim_cyl_r(radius, radius, height, max_i(sides, 3))
+}
+
+/// UV Sphere centered at origin, strictly closed manifold (single north/south pole vertices).
+pub fn prim_sphere(radius : Double, segs : Int, rings : Int) -> Mesh {
+  let r = max_d(math_abs(radius), 1e-6)
+  let ns = max_i(segs, 6)
+  let nr = max_i(rings, 4)
+  let m = mesh_new()
+  let south = m.add_vert(0.0, 0.0, -r)
+  let north = m.add_vert(0.0, 0.0, r)
+  let ring_verts : Array[Array[Int]] = Array::with_capacity(nr - 1)
+  for ir in 1..<nr {
+    let phi = -HALF_PI + PI * ir.to_double() / nr.to_double()
+    let cp = math_cos(phi)
+    let sp = math_sin(phi)
+    let row : Array[Int] = Array::with_capacity(ns)
+    for is_ in 0..<ns {
+      let theta = TWO_PI * is_.to_double() / ns.to_double()
+      row.push(m.add_vert(r * cp * math_cos(theta), r * cp * math_sin(theta), r * sp))
+    }
+    ring_verts.push(row)
+  }
+  // South cap
+  let first_row = ring_verts[0]
+  for is_ in 0..<ns {
+    let nxt = (is_ + 1) % ns
+    m.add_tri(south, first_row[nxt], first_row[is_], 0, 0)
+  }
+  // Middle bands
+  for ir in 0..<(ring_verts.length() - 1) {
+    let r0 = ring_verts[ir]
+    let r1 = ring_verts[ir + 1]
+    for is_ in 0..<ns {
+      let nxt = (is_ + 1) % ns
+      m.add_quad(r0[is_], r0[nxt], r1[nxt], r1[is_], 0, 0)
+    }
+  }
+  // North cap
+  let last_row = ring_verts[ring_verts.length() - 1]
+  for is_ in 0..<ns {
+    let nxt = (is_ + 1) % ns
+    m.add_tri(last_row[is_], last_row[nxt], north, 0, 0)
+  }
+  m
+}
+
+/// Torus centered in XY plane (axis along Z), strictly manifold genus-1 solid.
+pub fn prim_torus(major_r : Double, minor_r : Double, major_segs : Int, minor_segs : Int) -> Mesh {
+  let maj = max_d(major_r, 1e-5)
+  let minr = clamp_d(minor_r, 1e-6, maj * 0.99)
+  let n_maj = max_i(major_segs, 6)
+  let n_min = max_i(minor_segs, 4)
+  let m = mesh_new()
+  let grid : Array[Array[Int]] = Array::with_capacity(n_maj)
+  for i in 0..<n_maj {
+    let u = TWO_PI * i.to_double() / n_maj.to_double()
+    let cu = math_cos(u)
+    let su = math_sin(u)
+    let ring : Array[Int] = Array::with_capacity(n_min)
+    for j in 0..<n_min {
+      let v = TWO_PI * j.to_double() / n_min.to_double()
+      let cv = math_cos(v)
+      let sv = math_sin(v)
+      let rr = maj + minr * cv
+      ring.push(m.add_vert(rr * cu, rr * su, minr * sv))
+    }
+    grid.push(ring)
+  }
+  for i in 0..<n_maj {
+    let ni = (i + 1) % n_maj
+    for j in 0..<n_min {
+      let nj = (j + 1) % n_min
+      m.add_quad(grid[i][j], grid[ni][j], grid[ni][nj], grid[i][nj], 0, 0)
+    }
+  }
+  m
+}
+
+/// Robust 2D polygon ear-clipping triangulation (handles arbitrary concave simple polygons).
+/// Input vertices must be CCW; returns triangle index triples into `pts`.
+pub fn triangulate_polygon_2d(pts : Array[Vec2]) -> Array[(Int, Int, Int)] {
+  let n = pts.length()
+  let out : Array[(Int, Int, Int)] = Array::with_capacity(max_i(n - 2, 0))
+  if n < 3 {
+    return out
+  }
+  if n == 3 {
+    out.push((0, 1, 2))
+    return out
+  }
+  let idx : Array[Int] = Array::with_capacity(n)
+  for i in 0..<n {
+    idx.push(i)
+  }
+  let mut guard_iter = n * n + 16
+  while idx.length() > 3 && guard_iter > 0 {
+    guard_iter = guard_iter - 1
+    let m = idx.length()
+    let mut clipped = false
+    for i in 0..<m {
+      let prev = idx[(i + m - 1) % m]
+      let curr = idx[i]
+      let next = idx[(i + 1) % m]
+      let a = pts[prev]
+      let b = pts[curr]
+      let c = pts[next]
+      let area2 = orient2d(a, b, c)
+      if area2 <= 1e-12 {
+        continue
+      }
+      // Verify no other reflex/polygon vertex lies strictly inside or on triangle (a,b,c)
+      let mut has_inside = false
+      for k in 0..<m {
+        let vk = idx[k]
+        if vk == prev || vk == curr || vk == next {
+          continue
+        }
+        let p = pts[vk]
+        let o1 = orient2d(a, b, p)
+        let o2 = orient2d(b, c, p)
+        let o3 = orient2d(c, a, p)
+        if o1 >= -1e-12 && o2 >= -1e-12 && o3 >= -1e-12 {
+          has_inside = true
+          break
+        }
+      }
+      if !has_inside {
+        out.push((prev, curr, next))
+        // Remove curr from idx
+        let next_idx : Array[Int] = Array::with_capacity(m - 1)
+        for k in 0..<m {
+          if k != i {
+            next_idx.push(idx[k])
+          }
+        }
+        idx.clear()
+        for k in 0..<next_idx.length() {
+          idx.push(next_idx[k])
+        }
+        clipped = true
+        break
+      }
+    }
+    if !clipped {
+      // Degenerate/collinear fallback: clip best positive-area ear or collinear vertex
+      let mut best_i = 0
+      let mut best_a = -1e30
+      for i in 0..<m {
+        let prev = idx[(i + m - 1) % m]
+        let curr = idx[i]
+        let next = idx[(i + 1) % m]
+        let a2 = orient2d(pts[prev], pts[curr], pts[next])
+        if a2 > best_a {
+          best_a = a2
+          best_i = i
+        }
+      }
+      let prev = idx[(best_i + m - 1) % m]
+      let curr = idx[best_i]
+      let next = idx[(best_i + 1) % m]
+      if best_a > 1e-14 {
+        out.push((prev, curr, next))
+      }
+      let next_idx : Array[Int] = Array::with_capacity(m - 1)
+      for k in 0..<m {
+        if k != best_i {
+          next_idx.push(idx[k])
+        }
+      }
+      idx.clear()
+      for k in 0..<next_idx.length() {
+        idx.push(next_idx[k])
+      }
+    }
+  }
+  if idx.length() == 3 {
+    out.push((idx[0], idx[1], idx[2]))
+  }
+  out
+}
+
+/// Signed area of a 2D polygon (> 0 for CCW).
+pub fn polygon_signed_area_2d(pts : Array[Vec2]) -> Double {
+  let n = pts.length()
+  let mut a = 0.0
+  for i in 0..<n {
+    let p0 = pts[i]
+    let p1 = pts[(i + 1) % n]
+    a = a + (p0.x * p1.y - p1.x * p0.y)
+  }
+  a * 0.5
+}
+
+/// Extrude an arbitrary simple 2D polygon along Z centered at origin [-h/2, +h/2].
+pub fn prim_extrude(raw_pts : Array[Vec2], height : Double) -> Mesh {
+  let m = mesh_new()
+  if raw_pts.length() < 3 {
+    return m
+  }
+  // Remove consecutive duplicate points
+  let pts : Array[Vec2] = Array::with_capacity(raw_pts.length())
+  for i in 0..<raw_pts.length() {
+    let p = raw_pts[i]
+    if pts.length() == 0 || p.sub(pts[pts.length() - 1]).len_sq() > 1e-16 {
+      pts.push(p)
+    }
+  }
+  if pts.length() >= 2 && pts[0].sub(pts[pts.length() - 1]).len_sq() <= 1e-16 {
+    let _ = pts.pop()
+  }
+  if pts.length() < 3 {
+    return m
+  }
+  // Ensure CCW winding
+  if polygon_signed_area_2d(pts) < 0.0 {
+    pts.reverse()
+  }
+  let n = pts.length()
+  let hz = max_d(math_abs(height), 1e-6) * 0.5
+  let bot : Array[Int] = Array::with_capacity(n)
+  let top : Array[Int] = Array::with_capacity(n)
+  for i in 0..<n {
+    bot.push(m.add_vert(pts[i].x, pts[i].y, -hz))
+    top.push(m.add_vert(pts[i].x, pts[i].y, hz))
+  }
+  let tris = triangulate_polygon_2d(pts)
+  for k in 0..<tris.length() {
+    let (a, b, c) = tris[k]
+    // Bottom cap (-Z: reversed)
+    m.add_tri(bot[a], bot[c], bot[b], 0, 0)
+    // Top cap (+Z: CCW)
+    m.add_tri(top[a], top[b], top[c], 0, 1)
+  }
+  for i in 0..<n {
+    let j = (i + 1) % n
+    m.add_quad(bot[i], bot[j], top[j], top[i], 0, 2 + i)
+  }
+  m
+}
+
+/// Revolve a 2D (radius, z) profile around the Z axis (profile in r >= 0 half-plane).
+/// Open profile automatically closes to Z-axis caps; closed profile forms a toroidal solid.
+pub fn prim_revolve(raw_profile : Array[Vec2], segs : Int) -> Mesh {
+  let m = mesh_new()
+  if raw_profile.length() < 2 {
+    return m
+  }
+  let ns = max_i(segs, 6)
+  // Build clean closed profile loop in (r, z)
+  let prof : Array[Vec2] = Array::with_capacity(raw_profile.length() + 2)
+  for i in 0..<raw_profile.length() {
+    let p = Vec2::{ x: max_d(raw_profile[i].x, 0.0), y: raw_profile[i].y }
+    if prof.length() == 0 || p.sub(prof[prof.length() - 1]).len_sq() > 1e-16 {
+      prof.push(p)
+    }
+  }
+  if prof.length() < 2 {
+    return m
+  }
+  let first = prof[0]
+  let last = prof[prof.length() - 1]
+  let is_closed_loop = first.sub(last).len_sq() <= 1e-14 && prof.length() >= 4
+  if is_closed_loop {
+    let _ = prof.pop()
+  } else {
+    // Close open profile cleanly to Z axis if endpoints aren't already on r=0
+    if first.x > 1e-9 {
+      let padded : Array[Vec2] = Array::with_capacity(prof.length() + 2)
+      padded.push(Vec2::{ x: 0.0, y: first.y })
+      for i in 0..<prof.length() {
+        padded.push(prof[i])
+      }
+      if last.x > 1e-9 {
+        padded.push(Vec2::{ x: 0.0, y: last.y })
+      }
+      prof.clear()
+      for i in 0..<padded.length() {
+        prof.push(padded[i])
+      }
+    } else if last.x > 1e-9 {
+      prof.push(Vec2::{ x: 0.0, y: last.y })
+    }
+  }
+  // Ensure consistent outward orientation (signed area in (r, z) > 0 => outward normals)
+  if polygon_signed_area_2d(prof) < 0.0 {
+    prof.reverse()
+  }
+  let np = prof.length()
+  // Create vertex rings (or single axis vertex when r <= 1e-9)
+  let ring_ids : Array[Array[Int]] = Array::with_capacity(np)
+  let is_pole : Array[Bool] = Array::with_capacity(np)
+  for p in 0..<np {
+    let r = prof[p].x
+    let z = prof[p].y
+    if r <= 1e-9 {
+      let vid = m.add_vert(0.0, 0.0, z)
+      let row : Array[Int] = [vid]
+      ring_ids.push(row)
+      is_pole.push(true)
+    } else {
+      let row : Array[Int] = Array::with_capacity(ns)
+      for s in 0..<ns {
+        let ang = TWO_PI * s.to_double() / ns.to_double()
+        row.push(m.add_vert(r * math_cos(ang), r * math_sin(ang), z))
+      }
+      ring_ids.push(row)
+      is_pole.push(false)
+    }
+  }
+  let seg_count = if is_closed_loop { np } else { np - 1 }
+  for p in 0..<seg_count {
+    let q = (p + 1) % np
+    if is_pole[p] && is_pole[q] {
+      continue
+    } else if is_pole[p] {
+      let pole = ring_ids[p][0]
+      let rq = ring_ids[q]
+      for s in 0..<ns {
+        let sn = (s + 1) % ns
+        m.add_tri(pole, rq[sn], rq[s], 0, p)
+      }
+    } else if is_pole[q] {
+      let rp = ring_ids[p]
+      let pole = ring_ids[q][0]
+      for s in 0..<ns {
+        let sn = (s + 1) % ns
+        m.add_tri(rp[s], rp[sn], pole, 0, p)
+      }
+    } else {
+      let rp = ring_ids[p]
+      let rq = ring_ids[q]
+      for s in 0..<ns {
+        let sn = (s + 1) % ns
+        m.add_quad(rp[s], rp[sn], rq[sn], rq[s], 0, p)
+      }
+    }
+  }
+  if m.signed_volume() < 0.0 {
+    m.flip_winding()
+  } else {
+    m
+  }
+}

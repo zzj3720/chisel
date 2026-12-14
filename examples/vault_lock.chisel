@@ -1,0 +1,50 @@
+# Multi-part CNC Mechanical Vault Lock Assembly
+# Demonstrates: multi-part named nodes, local pivots, strict CSG cutouts, bevels, revolve, radial patterns,
+# PBR metallic/roughness/emissive materials, and zero-penetration flush assembly verified by `chisel lint`.
+
+# 1. Chamfered gunmetal CNC main housing with recessed dial bay + bolt channel + 4 corner screw bores
+_bolt_slot = box(1.2, 0.44, 0.44) | move(0.9, 0.0, 0.05)
+_dial_pocket = cyl(0.56, 0.22, segs=32) | move(-0.25, 0.0, 0.41)
+
+housing = box(2.4, 1.6, 0.8)
+  | bevel(vertical, 0.16, segs=3)
+  | cut(_bolt_slot)
+  | cut(_dial_pocket)
+  | cut(cyl(0.08, 1.2, segs=16), at=[(-0.98, -0.58, 0), (-0.98, 0.58, 0), (0.98, -0.58, 0), (0.98, 0.58, 0)])
+  | mat("gunmetal_cnc", color=(0.24, 0.27, 0.31), metallic=0.82, roughness=0.34)
+
+# 2. Sliding brass deadbolt seated cleanly inside the machined right channel (0.02 clearance on walls)
+deadbolt = box(1.1, 0.38, 0.38)
+  | bevel(all, 0.04)
+  | move(1.05, 0.0, 0.05)
+  | pivot(0.5, 0.0, 0.05)
+  | mat("machined_brass", color=(0.86, 0.67, 0.28), metallic=0.92, roughness=0.24)
+
+# 3. Lathe-revolved combination dial seated in the recessed bay with radial grip ribs & centered rotation pivot
+_dial_base = revolve([(0.0, 0.0), (0.50, 0.0), (0.50, 0.14), (0.44, 0.24), (0.28, 0.24), (0.24, 0.32), (0.0, 0.32)], segs=32)
+_grip_rib = box(0.06, 0.05, 0.12) | move(0.0, 0.0, 0.07)
+_grip_ring = _grip_rib | pattern_radial(12, radius=0.49)
+dial = _dial_base
+  | union(_grip_ring)
+  | move(-0.25, 0.0, 0.30)
+  | pivot(-0.25, 0.0, 0.30)
+  | mat("satin_titanium", color=(0.74, 0.77, 0.80), metallic=0.90, roughness=0.22)
+
+# 4. Indicator pointer cap on top of housing
+status_bezel = cyl(0.11, 0.06, segs=20)
+  | move(0.55, 0.48, 0.43)
+  | mat("anodized_black", color=(0.12, 0.13, 0.15), metallic=0.5, roughness=0.4)
+
+status_led = cyl(0.07, 0.03, segs=20)
+  | on(status_bezel)
+  | mat("emerald_led", color=(0.15, 0.95, 0.48), metallic=0.0, roughness=0.18, emissive=(0.12, 0.85, 0.38))
+
+# 5. Four stainless hex socket cap screws sitting flush on the top face around the corner bores
+_screw = prism(6, 0.11, 0.07) | move(0, 0, 0.435)
+screw_fl = _screw | move(-0.98, -0.58, 0) | mat("stainless_steel", color=(0.80, 0.83, 0.86), metallic=0.92, roughness=0.20)
+screw_bl = _screw | move(-0.98,  0.58, 0) | mat("stainless_steel", color=(0.80, 0.83, 0.86), metallic=0.92, roughness=0.20)
+screw_fr = _screw | move( 0.98, -0.58, 0) | mat("stainless_steel", color=(0.80, 0.83, 0.86), metallic=0.92, roughness=0.20)
+screw_br = _screw | move( 0.98,  0.58, 0) | mat("stainless_steel", color=(0.80, 0.83, 0.86), metallic=0.92, roughness=0.20)
+
+clearance(housing, deadbolt)
+clearance(housing, dial)

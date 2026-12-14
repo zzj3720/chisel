@@ -1,0 +1,561 @@
+///| Flat-array BVH for fast CSG overlap localization, raycasting, winding numbers, and 3D clearance.
+
+pub struct Bvh {
+  boxes : Array[Aabb]
+  left : Array[Int]    // >= 0: left child node; < 0: -(start + 1) into tri_order
+  right : Array[Int]   // >= 0: right child node (internal) or count (leaf)
+  tri_order : Array[Int]
+  tri_boxes : Array[Aabb]
+}
+
+fn bvh_build_node(
+  boxes : Array[Aabb],
+  left : Array[Int],
+  right : Array[Int],
+  tri_order : Array[Int],
+  tri_boxes : Array[Aabb],
+  centroids : Array[Vec3],
+  start : Int,
+  end : Int,
+) -> Int {
+  let node_idx = boxes.length()
+  let mut b = aabb_empty()
+  let mut cb = aabb_empty()
+  for i in start..<end {
+    let ti = tri_order[i]
+    b = b.union(tri_boxes[ti])
+    cb = cb.include_pt(centroids[ti])
+  }
+  boxes.push(b)
+  left.push(-1)
+  right.push(0)
+  let count = end - start
+  if count <= 4 {
+    left[node_idx] = -(start + 1)
+    right[node_idx] = count
+    return node_idx
+  }
+  let sx = cb.max_x - cb.min_x
+  let sy = cb.max_y - cb.min_y
+  let sz = cb.max_z - cb.min_z
+  let axis = if sx >= sy && sx >= sz {
+    0
+  } else if sy >= sz {
+    1
+  } else {
+    2
+  }
+  let mid_val = if axis == 0 {
+    (cb.min_x + cb.max_x) * 0.5
+  } else if axis == 1 {
+    (cb.min_y + cb.max_y) * 0.5
+  } else {
+    (cb.min_z + cb.max_z) * 0.5
+  }
+  // In-place partition around midpoint
+  let mut lo = start
+  let mut hi = end - 1
+  while lo <= hi {
+    let v = centroids[tri_order[lo]].axis(axis)
+    if v < mid_val {
+      lo = lo + 1
+    } else {
+      tri_order.swap(lo, hi)
+      hi = hi - 1
+    }
+  }
+  let mut mid = lo
+  if mid <= start || mid >= end {
+    mid = start + count / 2
+  }
+  let l_child = bvh_build_node(boxes, left, right, tri_order, tri_boxes, centroids, start, mid)
+  let r_child = bvh_build_node(boxes, left, right, tri_order, tri_boxes, centroids, mid, end)
+  left[node_idx] = l_child
+  right[node_idx] = r_child
+  node_idx
+}
+
+pub fn bvh_build(mesh : Mesh) -> Bvh {
+  let nt = mesh.tri_count()
+  let tri_order : Array[Int] = Array::with_capacity(nt)
+  let tri_boxes : Array[Aabb] = Array::with_capacity(nt)
+  let centroids : Array[Vec3] = Array::with_capacity(nt)
+  for t in 0..<nt {
+    tri_order.push(t)
+    tri_boxes.push(mesh.tri_aabb(t))
+    centroids.push(mesh.tri_centroid(t))
+  }
+  let boxes : Array[Aabb] = Array::with_capacity(nt * 2 + 1)
+  let left : Array[Int] = Array::with_capacity(nt * 2 + 1)
+  let right : Array[Int] = Array::with_capacity(nt * 2 + 1)
+  if nt > 0 {
+    let _ = bvh_build_node(boxes, left, right, tri_order, tri_boxes, centroids, 0, nt)
+  }
+  Bvh::{ boxes, left, right, tri_order, tri_boxes }
+}
+
+pub fn Bvh::is_empty(self : Bvh) -> Bool {
+  self.boxes.length() == 0
+}
+
+pub fn Bvh::query_aabb(self : Bvh, query : Aabb, eps : Double, out : Array[Int]) -> Unit {
+  if self.boxes.length() == 0 {
+    return
+  }
+  let stack : Array[Int] = Array::with_capacity(64)
+  stack.push(0)
+  while stack.length() > 0 {
+    let n = stack.pop().unwrap_or(0)
+    if !self.boxes[n].overlaps(query, eps) {
+      continue
+    }
+    let l = self.left[n]
+    if l < 0 {
+      let start = -l - 1
+      let count = self.right[n]
+      for i in start..<(start + count) {
+        let ti = self.tri_order[i]
+        if self.tri_boxes[ti].overlaps(query, eps) {
+          out.push(ti)
+        }
+      }
+    } else {
+      stack.push(l)
+      stack.push(self.right[n])
+    }
+  }
+}
+
+/// Dual-tree BVH traversal returning all overlapping triangle index pairs (ta, tb).
+pub fn bvh_overlap_pairs(a : Bvh, b : Bvh, eps : Double) -> Array[(Int, Int)] {
+  let pairs : Array[(Int, Int)] = Array::with_capacity(64)
+  if a.boxes.length() == 0 || b.boxes.length() == 0 {
+    return pairs
+  }
+  let stack_a : Array[Int] = Array::with_capacity(128)
+  let stack_b : Array[Int] = Array::with_capacity(128)
+  stack_a.push(0)
+  stack_b.push(0)
+  while stack_a.length() > 0 {
+    let na = stack_a.pop().unwrap_or(0)
+    let nb = stack_b.pop().unwrap_or(0)
+    if !a.boxes[na].overlaps(b.boxes[nb], eps) {
+      continue
+    }
+    let la = a.left[na]
+    let lb = b.left[nb]
+    if la < 0 && lb < 0 {
+      let sa = -la - 1
+      let ca = a.right[na]
+      let sb = -lb - 1
+      let cb = b.right[nb]
+      for ia in sa..<(sa + ca) {
+        let ta = a.tri_order[ia]
+        let ba = a.tri_boxes[ta]
+        for ib in sb..<(sb + cb) {
+          let tb = b.tri_order[ib]
+          if ba.overlaps(b.tri_boxes[tb], eps) {
+            pairs.push((ta, tb))
+          }
+        }
+      }
+    } else if la < 0 {
+      stack_a.push(na)
+      stack_b.push(lb)
+      stack_a.push(na)
+      stack_b.push(b.right[nb])
+    } else if lb < 0 {
+      stack_a.push(la)
+      stack_b.push(nb)
+      stack_a.push(a.right[na])
+      stack_b.push(nb)
+    } else {
+      // Descend larger box first
+      let sza = a.boxes[na].size()
+      let szb = b.boxes[nb].size()
+      if sza.x + sza.y + sza.z >= szb.x + szb.y + szb.z {
+        stack_a.push(la)
+        stack_b.push(nb)
+        stack_a.push(a.right[na])
+        stack_b.push(nb)
+      } else {
+        stack_a.push(na)
+        stack_b.push(lb)
+        stack_a.push(na)
+        stack_b.push(b.right[nb])
+      }
+    }
+  }
+  pairs
+}
+
+/// Exact Van Oosterom–Strackee solid angle of triangle (a, b, c) as seen from p.
+pub fn tri_solid_angle(p : Vec3, a : Vec3, b : Vec3, c : Vec3) -> Double {
+  let pa = a.sub(p)
+  let pb = b.sub(p)
+  let pc = c.sub(p)
+  let la = pa.len()
+  let lb = pb.len()
+  let lc = pc.len()
+  if la < 1e-15 || lb < 1e-15 || lc < 1e-15 {
+    return 0.0
+  }
+  let num = pa.dot(pb.cross(pc))
+  let den = la * lb * lc + pa.dot(pb) * lc + pb.dot(pc) * la + pc.dot(pa) * lb
+  2.0 * math_atan2(num, den)
+}
+
+/// Exact generalized winding number of a closed mesh at point p.
+/// Returns ~1.0 strictly inside a CCW closed solid, ~0.0 outside.
+/// Zero ray-grazing edge/vertex degeneracies!
+pub fn mesh_winding_number(mesh : Mesh, p : Vec3) -> Double {
+  let mut total = 0.0
+  let nt = mesh.tri_count()
+  for t in 0..<nt {
+    let a = mesh.vert(mesh.ti[t])
+    let b = mesh.vert(mesh.tj[t])
+    let c = mesh.vert(mesh.tk[t])
+    total = total + tri_solid_angle(p, a, b, c)
+  }
+  total / (4.0 * PI)
+}
+
+/// Squared distance from point p to triangle (a, b, c) (Ericson, Real-Time Collision Detection).
+pub fn point_tri_dist_sq(p : Vec3, a : Vec3, b : Vec3, c : Vec3) -> Double {
+  let ab = b.sub(a)
+  let ac = c.sub(a)
+  let ap = p.sub(a)
+  let d1 = ab.dot(ap)
+  let d2 = ac.dot(ap)
+  if d1 <= 0.0 && d2 <= 0.0 {
+    return p.dist_sq(a)
+  }
+  let bp = p.sub(b)
+  let d3 = ab.dot(bp)
+  let d4 = ac.dot(bp)
+  if d3 >= 0.0 && d4 <= d3 {
+    return p.dist_sq(b)
+  }
+  let vc = d1 * d4 - d3 * d2
+  if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+    let v = d1 / (d1 - d3)
+    return p.dist_sq(a.add(ab.scale(v)))
+  }
+  let cp = p.sub(c)
+  let d5 = ab.dot(cp)
+  let d6 = ac.dot(cp)
+  if d6 >= 0.0 && d5 <= d6 {
+    return p.dist_sq(c)
+  }
+  let vb = d5 * d2 - d1 * d6
+  if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+    let w = d2 / (d2 - d6)
+    return p.dist_sq(a.add(ac.scale(w)))
+  }
+  let va = d3 * d6 - d5 * d4
+  if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+    let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+    return p.dist_sq(b.add(c.sub(b).scale(w)))
+  }
+  let denom = 1.0 / (va + vb + vc)
+  let v = vb * denom
+  let w = vc * denom
+  let closest = a.add(ab.scale(v)).add(ac.scale(w))
+  p.dist_sq(closest)
+}
+
+/// BVH-accelerated squared minimum distance from point p to mesh surface.
+pub fn bvh_point_dist_sq(mesh : Mesh, bvh : Bvh, p : Vec3) -> Double {
+  if bvh.boxes.length() == 0 {
+    return 1e30
+  }
+  let mut best = 1e30
+  let stack : Array[Int] = Array::with_capacity(64)
+  stack.push(0)
+  while stack.length() > 0 {
+    let n = stack.pop().unwrap_or(0)
+    if bvh.boxes[n].dist_sq_to_point(p) >= best {
+      continue
+    }
+    let l = bvh.left[n]
+    if l < 0 {
+      let start = -l - 1
+      let count = bvh.right[n]
+      for i in start..<(start + count) {
+        let t = bvh.tri_order[i]
+        if bvh.tri_boxes[t].dist_sq_to_point(p) >= best {
+          continue
+        }
+        let d2 = point_tri_dist_sq(
+          p,
+          mesh.vert(mesh.ti[t]),
+          mesh.vert(mesh.tj[t]),
+          mesh.vert(mesh.tk[t]),
+        )
+        if d2 < best {
+          best = d2
+        }
+      }
+    } else {
+      let r = bvh.right[n]
+      let dl = bvh.boxes[l].dist_sq_to_point(p)
+      let dr = bvh.boxes[r].dist_sq_to_point(p)
+      if dl < dr {
+        if dr < best { stack.push(r) }
+        if dl < best { stack.push(l) }
+      } else {
+        if dl < best { stack.push(l) }
+        if dr < best { stack.push(r) }
+      }
+    }
+  }
+  best
+}
+
+/// Squared distance between two line segments (p1, q1) and (p2, q2).
+pub fn seg_seg_dist_sq(p1 : Vec3, q1 : Vec3, p2 : Vec3, q2 : Vec3) -> Double {
+  let d1 = q1.sub(p1)
+  let d2 = q2.sub(p2)
+  let r = p1.sub(p2)
+  let a = d1.dot(d1)
+  let e = d2.dot(d2)
+  let f = d2.dot(r)
+  let mut s = 0.0
+  let mut t = 0.0
+  if a <= 1e-18 && e <= 1e-18 {
+    return p1.dist_sq(p2)
+  }
+  if a <= 1e-18 {
+    t = clamp_d(f / e, 0.0, 1.0)
+  } else {
+    let c = d1.dot(r)
+    if e <= 1e-18 {
+      s = clamp_d(-c / a, 0.0, 1.0)
+    } else {
+      let b = d1.dot(d2)
+      let denom = a * e - b * b
+      if denom != 0.0 {
+        s = clamp_d((b * f - c * e) / denom, 0.0, 1.0)
+      }
+      t = (b * s + f) / e
+      if t < 0.0 {
+        t = 0.0
+        s = clamp_d(-c / a, 0.0, 1.0)
+      } else if t > 1.0 {
+        t = 1.0
+        s = clamp_d((b - c) / a, 0.0, 1.0)
+      }
+    }
+  }
+  let c1 = p1.add(d1.scale(s))
+  let c2 = p2.add(d2.scale(t))
+  c1.dist_sq(c2)
+}
+
+/// Exact squared distance between two triangles in 3D (for non-intersecting triangles).
+pub fn tri_tri_dist_sq(
+  a0 : Vec3,
+  a1 : Vec3,
+  a2 : Vec3,
+  b0 : Vec3,
+  b1 : Vec3,
+  b2 : Vec3,
+) -> Double {
+  let mut best = point_tri_dist_sq(a0, b0, b1, b2)
+  best = min_d(best, point_tri_dist_sq(a1, b0, b1, b2))
+  best = min_d(best, point_tri_dist_sq(a2, b0, b1, b2))
+  best = min_d(best, point_tri_dist_sq(b0, a0, a1, a2))
+  best = min_d(best, point_tri_dist_sq(b1, a0, a1, a2))
+  best = min_d(best, point_tri_dist_sq(b2, a0, a1, a2))
+  best = min_d(best, seg_seg_dist_sq(a0, a1, b0, b1))
+  best = min_d(best, seg_seg_dist_sq(a0, a1, b1, b2))
+  best = min_d(best, seg_seg_dist_sq(a0, a1, b2, b0))
+  best = min_d(best, seg_seg_dist_sq(a1, a2, b0, b1))
+  best = min_d(best, seg_seg_dist_sq(a1, a2, b1, b2))
+  best = min_d(best, seg_seg_dist_sq(a1, a2, b2, b0))
+  best = min_d(best, seg_seg_dist_sq(a2, a0, b0, b1))
+  best = min_d(best, seg_seg_dist_sq(a2, a0, b1, b2))
+  best = min_d(best, seg_seg_dist_sq(a2, a0, b2, b0))
+  best
+}
+
+/// BVH-accelerated surface-to-surface minimum distance between two meshes.
+pub fn bvh_mesh_surface_dist(ma : Mesh, ba : Bvh, mb : Mesh, bb : Bvh) -> Double {
+  if ba.is_empty() || bb.is_empty() {
+    return 1e30
+  }
+  let mut best = 1e30
+  let sa : Array[Int] = Array::with_capacity(128)
+  let sb : Array[Int] = Array::with_capacity(128)
+  sa.push(0)
+  sb.push(0)
+  while sa.length() > 0 {
+    let na = sa.pop().unwrap_or(0)
+    let nb = sb.pop().unwrap_or(0)
+    if ba.boxes[na].dist_sq_to_aabb(bb.boxes[nb]) >= best {
+      continue
+    }
+    let la = ba.left[na]
+    let lb = bb.left[nb]
+    if la < 0 && lb < 0 {
+      let sta = -la - 1
+      let ca = ba.right[na]
+      let stb = -lb - 1
+      let cb = bb.right[nb]
+      for ia in sta..<(sta + ca) {
+        let ta = ba.tri_order[ia]
+        let box_a = ba.tri_boxes[ta]
+        let a0 = ma.vert(ma.ti[ta])
+        let a1 = ma.vert(ma.tj[ta])
+        let a2 = ma.vert(ma.tk[ta])
+        for ib in stb..<(stb + cb) {
+          let tb = bb.tri_order[ib]
+          if box_a.dist_sq_to_aabb(bb.tri_boxes[tb]) >= best {
+            continue
+          }
+          let d2 = tri_tri_dist_sq(
+            a0, a1, a2,
+            mb.vert(mb.ti[tb]), mb.vert(mb.tj[tb]), mb.vert(mb.tk[tb]),
+          )
+          if d2 < best {
+            best = d2
+            if best <= 1e-18 {
+              return 0.0
+            }
+          }
+        }
+      }
+    } else if la < 0 {
+      let rb = bb.right[nb]
+      let d1 = ba.boxes[na].dist_sq_to_aabb(bb.boxes[lb])
+      let d2 = ba.boxes[na].dist_sq_to_aabb(bb.boxes[rb])
+      if d1 < d2 {
+        if d2 < best { sa.push(na); sb.push(rb) }
+        if d1 < best { sa.push(na); sb.push(lb) }
+      } else {
+        if d1 < best { sa.push(na); sb.push(lb) }
+        if d2 < best { sa.push(na); sb.push(rb) }
+      }
+    } else if lb < 0 {
+      let ra = ba.right[na]
+      let d1 = ba.boxes[la].dist_sq_to_aabb(bb.boxes[nb])
+      let d2 = ba.boxes[ra].dist_sq_to_aabb(bb.boxes[nb])
+      if d1 < d2 {
+        if d2 < best { sa.push(ra); sb.push(nb) }
+        if d1 < best { sa.push(la); sb.push(nb) }
+      } else {
+        if d1 < best { sa.push(la); sb.push(nb) }
+        if d2 < best { sa.push(ra); sb.push(nb) }
+      }
+    } else {
+      let sza = ba.boxes[na].size()
+      let szb = bb.boxes[nb].size()
+      if sza.x + sza.y + sza.z >= szb.x + szb.y + szb.z {
+        let ra = ba.right[na]
+        let d1 = ba.boxes[la].dist_sq_to_aabb(bb.boxes[nb])
+        let d2 = ba.boxes[ra].dist_sq_to_aabb(bb.boxes[nb])
+        if d1 < d2 {
+          if d2 < best { sa.push(ra); sb.push(nb) }
+          if d1 < best { sa.push(la); sb.push(nb) }
+        } else {
+          if d1 < best { sa.push(la); sb.push(nb) }
+          if d2 < best { sa.push(ra); sb.push(nb) }
+        }
+      } else {
+        let rb = bb.right[nb]
+        let d1 = ba.boxes[na].dist_sq_to_aabb(bb.boxes[lb])
+        let d2 = ba.boxes[na].dist_sq_to_aabb(bb.boxes[rb])
+        if d1 < d2 {
+          if d2 < best { sa.push(na); sb.push(rb) }
+          if d1 < best { sa.push(na); sb.push(lb) }
+        } else {
+          if d1 < best { sa.push(na); sb.push(lb) }
+          if d2 < best { sa.push(na); sb.push(rb) }
+        }
+      }
+    }
+  }
+  math_sqrt(best)
+}
+
+/// Fast BVH ray-triangle hit (used for interior classification & queries).
+pub val struct RayHit {
+  hit : Bool
+  t : Double
+  tri : Int
+}
+
+fn ray_aabb_hit(o : Vec3, inv_d : Vec3, b : Aabb, max_t : Double) -> Bool {
+  let tx1 = (b.min_x - o.x) * inv_d.x
+  let tx2 = (b.max_x - o.x) * inv_d.x
+  let mut tmin = min_d(tx1, tx2)
+  let mut tmax = max_d(tx1, tx2)
+  let ty1 = (b.min_y - o.y) * inv_d.y
+  let ty2 = (b.max_y - o.y) * inv_d.y
+  tmin = max_d(tmin, min_d(ty1, ty2))
+  tmax = min_d(tmax, max_d(ty1, ty2))
+  let tz1 = (b.min_z - o.z) * inv_d.z
+  let tz2 = (b.max_z - o.z) * inv_d.z
+  tmin = max_d(tmin, min_d(tz1, tz2))
+  tmax = min_d(tmax, max_d(tz1, tz2))
+  tmax >= max_d(tmin, 0.0) && tmin <= max_t
+}
+
+pub fn bvh_raycast(mesh : Mesh, bvh : Bvh, origin : Vec3, dir : Vec3, max_t : Double) -> RayHit {
+  if bvh.is_empty() {
+    return RayHit::{ hit: false, t: max_t, tri: -1 }
+  }
+  let inv_d = Vec3::{
+    x: if math_abs(dir.x) > 1e-18 { 1.0 / dir.x } else { 1e18 },
+    y: if math_abs(dir.y) > 1e-18 { 1.0 / dir.y } else { 1e18 },
+    z: if math_abs(dir.z) > 1e-18 { 1.0 / dir.z } else { 1e18 },
+  }
+  let mut best_t = max_t
+  let mut best_tri = -1
+  let stack : Array[Int] = Array::with_capacity(64)
+  stack.push(0)
+  while stack.length() > 0 {
+    let n = stack.pop().unwrap_or(0)
+    if !ray_aabb_hit(origin, inv_d, bvh.boxes[n], best_t) {
+      continue
+    }
+    let l = bvh.left[n]
+    if l < 0 {
+      let start = -l - 1
+      let count = bvh.right[n]
+      for i in start..<(start + count) {
+        let ti = bvh.tri_order[i]
+        let a = mesh.vert(mesh.ti[ti])
+        let b = mesh.vert(mesh.tj[ti])
+        let c = mesh.vert(mesh.tk[ti])
+        let e1 = b.sub(a)
+        let e2 = c.sub(a)
+        let h = dir.cross(e2)
+        let det = e1.dot(h)
+        if math_abs(det) < 1e-14 {
+          continue
+        }
+        let f = 1.0 / det
+        let s = origin.sub(a)
+        let u = f * s.dot(h)
+        if u < -1e-9 || u > 1.0 + 1e-9 {
+          continue
+        }
+        let q = s.cross(e1)
+        let v = f * dir.dot(q)
+        if v < -1e-9 || u + v > 1.0 + 1e-9 {
+          continue
+        }
+        let t = f * e2.dot(q)
+        if t > 1e-9 && t < best_t {
+          best_t = t
+          best_tri = ti
+        }
+      }
+    } else {
+      stack.push(l)
+      stack.push(bvh.right[n])
+    }
+  }
+  RayHit::{ hit: best_tri >= 0, t: best_t, tri: best_tri }
+}
