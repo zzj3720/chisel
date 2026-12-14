@@ -250,7 +250,7 @@ def run_chisel(
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         dt = (time.perf_counter() - t0) * 1000.0
         if proc.returncode != 0:
-            return {"ok": False, "wall_ms": dt, "error": (proc.stdout + proc.stderr).strip()[-240:]}
+            return {"ok": False, "wall_ms": dt, "glb_bytes": 0, "png_bytes": 0, "error": (proc.stdout + proc.stderr).strip()[-240:]}
         walls.append(dt)
         last = json.loads(proc.stdout)
     parts = last["audit"]["parts"]
@@ -261,7 +261,7 @@ def run_chisel(
                 chosen = pt
                 break
         if chosen is None:
-            return {"ok": False, "wall_ms": statistics.median(walls), "error": f"target part `{target_part}` missing in Chisel output"}
+            return {"ok": False, "wall_ms": statistics.median(walls), "glb_bytes": 0, "png_bytes": 0, "error": f"target part `{target_part}` missing in Chisel output"}
     else:
         chosen = max(parts, key=lambda x: x["tris"])
     return {
@@ -273,8 +273,8 @@ def run_chisel(
         "tris": int(chosen["tris"]),
         "genus": int(chosen["genus"]),
         "vol": float(chosen["volume"]),
-        "glb_bytes": out_glb.stat().st_size if out_glb and out_glb.exists() else 0,
-        "png_bytes": out_png.stat().st_size if out_png and out_png.exists() else 0,
+        "glb_bytes": out_glb.stat().st_size if out_glb and out_glb.is_file() else 0,
+        "png_bytes": out_png.stat().st_size if out_png and out_png.is_file() else 0,
     }
 
 
@@ -299,13 +299,13 @@ def run_sculta(
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         dt = (time.perf_counter() - t0) * 1000.0
         if proc.returncode != 0:
-            return {"ok": False, "wall_ms": dt, "error": (proc.stdout + proc.stderr).strip()[-240:]}
+            return {"ok": False, "wall_ms": dt, "glb_bytes": 0, "png_bytes": 0, "error": (proc.stdout + proc.stderr).strip()[-240:]}
         walls.append(dt)
         last_out = proc.stdout + proc.stderr
     info = parse_sculta_part(last_out, target_part=target_part)
     info["wall_ms"] = statistics.median(walls)
-    info["glb_bytes"] = out_glb.stat().st_size if out_glb and out_glb.exists() else 0
-    info["png_bytes"] = out_png.stat().st_size if out_png and out_png.exists() else 0
+    info["glb_bytes"] = out_glb.stat().st_size if out_glb and out_glb.is_file() else 0
+    info["png_bytes"] = out_png.stat().st_size if out_png and out_png.is_file() else 0
     return info
 
 
@@ -389,12 +389,18 @@ def main() -> int:
         if p_old.is_file(): p_old.unlink()
     png_c = run_chisel(args.chisel, flange_c, None, flange_c_png, args.reps, "512x512", target_part="p")
     png_s = run_sculta(args.sculta, flange_s, None, flange_s_png, args.reps, target_part="p")
-    if not (png_c["ok"] and flange_c_png.is_file() and flange_c_png.stat().st_size > 500):
+    png_c_ok = bool(png_c.get("ok")) and flange_c_png.is_file() and flange_c_png.stat().st_size > 500
+    png_s_ok = bool(png_s.get("ok")) and flange_s_png.is_file() and flange_s_png.stat().st_size > 500
+    if not png_c_ok:
+        png_c["ok"] = False
+        png_c["png_bytes"] = 0
         failures += 1
-    if not (png_s["ok"] and flange_s_png.is_file() and flange_s_png.stat().st_size > 500):
+    if not png_s_ok:
+        png_s["ok"] = False
+        png_s["png_bytes"] = 0
         failures += 1
-    png_delta_c = max(0.0, png_c["wall_ms"] - eval_only_c["wall_ms"])
-    png_delta_s = max(0.0, png_s["wall_ms"] - eval_only_s["wall_ms"])
+    png_delta_c = max(0.0, png_c["wall_ms"] - eval_only_c["wall_ms"]) if (png_c_ok and eval_only_c.get("ok")) else None
+    png_delta_s = max(0.0, png_s["wall_ms"] - eval_only_s["wall_ms"]) if (png_s_ok and eval_only_s.get("ok")) else None
     # Also render quad PNGs for pipe_tee, beveled_enclosure, hex_nut and strictly verify every output!
     extra_previews = []
     for qname in ("pipe_tee", "beveled_enclosure", "hex_nut"):
@@ -404,14 +410,16 @@ def main() -> int:
         if sp.is_file(): sp.unlink()
         rc_q = run_chisel(args.chisel, args.out_dir / f"{qname}.chisel", None, cp, 1, "512x512", target_part="p")
         rs_q = run_sculta(args.sculta, args.out_dir / f"{qname}.sculta", None, sp, 1, target_part="p")
-        ok_c = bool(rc_q["ok"]) and cp.is_file() and cp.stat().st_size > 500
-        ok_s = bool(rs_q["ok"]) and sp.is_file() and sp.stat().st_size > 500
+        ok_c = bool(rc_q.get("ok")) and cp.is_file() and cp.stat().st_size > 500
+        ok_s = bool(rs_q.get("ok")) and sp.is_file() and sp.stat().st_size > 500
         if not ok_c or not ok_s:
             failures += 1
         extra_previews.append({"task": qname, "chisel_ok": ok_c, "sculta_ok": ok_s, "chisel_bytes": cp.stat().st_size if cp.is_file() else 0, "sculta_bytes": sp.stat().st_size if sp.is_file() else 0})
 
     report["rss_mb"] = {"chisel": rss_c, "sculta": rss_s}
     report["quad_preview"] = {
+        "chisel_ok": png_c_ok,
+        "sculta_ok": png_s_ok,
         "chisel": png_c,
         "sculta": png_s,
         "chisel_eval_only_ms": eval_only_c["wall_ms"],
@@ -421,10 +429,12 @@ def main() -> int:
         "extra": extra_previews,
     }
     print(f"\nPeak RSS (flange_plate + GLB): Chisel = {rss_c:.2f} MB | Sculta = {rss_s:.2f} MB")
+    c_delta_s = f"{png_delta_c:.1f} ms" if png_delta_c is not None else "N/A"
+    s_delta_s = f"{png_delta_s:.1f} ms" if png_delta_s is not None else "N/A"
     print(
         f"Quad PNG preview 512x512 (flange_plate): "
-        f"Chisel = {png_c['wall_ms']:.1f} ms (eval={eval_only_c['wall_ms']:.1f} ms, PNG delta={png_delta_c:.1f} ms, {png_c['png_bytes']/1024:.1f} KB) | "
-        f"Sculta = {png_s['wall_ms']:.1f} ms (eval={eval_only_s['wall_ms']:.1f} ms, PNG delta={png_delta_s:.1f} ms, {png_s['png_bytes']/1024:.1f} KB)\n"
+        f"Chisel = {'PASS' if png_c_ok else 'FAIL'} {png_c['wall_ms']:.1f} ms (eval={eval_only_c['wall_ms']:.1f} ms, PNG delta={c_delta_s}, {png_c.get('png_bytes', 0)/1024:.1f} KB) | "
+        f"Sculta = {'PASS' if png_s_ok else 'FAIL'} {png_s['wall_ms']:.1f} ms (eval={eval_only_s['wall_ms']:.1f} ms, PNG delta={s_delta_s}, {png_s.get('png_bytes', 0)/1024:.1f} KB)\n"
     )
 
     print(f"## 2. Heavy CSG Stress Benchmarks (from sculta/bench/csg/*.sculta, reps={args.reps})")
