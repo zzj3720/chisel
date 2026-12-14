@@ -1089,7 +1089,11 @@ fn eval_expr(
             // Evaluate tools in exact left-to-right script order
             let mut ci = chain_args.length() - 1
             while ci >= 0 {
-              collect_bool_tool_meshes(sess, chain_args[ci], strict, queries, pending_pivot, op, tools)?
+              let cargs = chain_args[ci]
+              for a in 0..<cargs.length() {
+                if expr_inherits_approx(sess, cargs[a].expr) { sess.stmt_approx = true }
+              }
+              collect_bool_tool_meshes(sess, cargs, strict, queries, pending_pivot, op, tools)?
               ci = ci - 1
             }
             let r = geom::csg_bool_batch(target, tools, bool_op, strict)?
@@ -1182,9 +1186,13 @@ pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[Eval
                 Some(VMesh(target)) => {
                   let tools : Array[geom::Mesh] = Array::with_capacity(end_i - i)
                   let mut ok_t : Result[Unit, String] = Ok(())
+                  let mut tool_approx = false
                   for k in i..<end_i {
                     match stmts[k] {
                       SAssign(_, EPipe(_, opk, argsk)) => {
+                        for a in 0..<argsk.length() {
+                          if expr_inherits_approx(self, argsk[a].expr) { tool_approx = true }
+                        }
                         match collect_bool_tool_meshes(self, argsk, strict, queries, pending_pivot, opk, tools) {
                           Ok(_) => ()
                           Err(e) => { ok_t = Err(e); break }
@@ -1198,19 +1206,23 @@ pub fn Session::eval(self : Session, src : String, strict : Bool) -> Result[Eval
                     Ok(_) => {
                       match geom::csg_bool_batch(target, tools, bool_op, strict) {
                         Ok(r) => {
-                          if r.approximate {
-                            self.approximate = true
-                            self.stmt_approx = true
+                          if strict && !name.starts_with("_") && r.mesh.tri_count() == 0 {
+                            Err("CHISEL_EMPTY_SOLID: part `" + name + "` has 0 triangles (empty result in strict mode)")
+                          } else {
+                            if r.approximate {
+                              self.approximate = true
+                              self.stmt_approx = true
+                            }
+                            self.vars.set(name, Value::VMesh(r.mesh))
+                            let prev_a = self.part_approx.get(name).unwrap_or(false)
+                            self.part_approx.set(name, prev_a || self.stmt_approx || tool_approx)
+                            if !name.starts_with("_") {
+                              register_part_name(self, name)
+                              self.part_hidden.set(name, false)
+                              updated.push(name)
+                            }
+                            Ok(())
                           }
-                          self.vars.set(name, Value::VMesh(r.mesh))
-                          let prev_a = self.part_approx.get(name).unwrap_or(false)
-                          self.part_approx.set(name, prev_a || self.stmt_approx)
-                          if !name.starts_with("_") {
-                            register_part_name(self, name)
-                            self.part_hidden.set(name, false)
-                            updated.push(name)
-                          }
-                          Ok(())
                         }
                         Err(e) => Err(e)
                       }

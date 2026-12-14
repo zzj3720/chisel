@@ -77,6 +77,7 @@ def main() -> int:
         q_glb = tmp / "mcp_q.glb"
         p_glb = tmp / "mcp_p_approx.glb"
         bare_glb = tmp / "mcp_bare_approx.glb"
+        batch_approx_glb = tmp / "mcp_batch_approx.glb"
         reqs = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
@@ -87,9 +88,11 @@ def main() -> int:
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "badv = box(1)", "view": "sideways", "out": [str(bad_glb), str(bad_png)]}}},
             {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "badsize = box(1)", "size": 4294967424, "out": [str(ovf_png)]}}},
             {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "inspect", "arguments": {}}},
-            # Empty intermediate solid in strict eval rejected immediately before checkpoint("mid")
+            # Empty intermediate solid in strict eval (both single AND coalesced batch cuts!) rejected before checkpoint("mid")
             {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": 'p = box(1) | intersect(box(1, at=(5,0,0)))\ncheckpoint("mid")\np = box(1)', "strict": True}}},
             {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "tx", "arguments": {"op": "restore", "name": "mid"}}},
+            {"jsonrpc": "2.0", "id": 27, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": 'q = box(1, at=(5,0,0))\np = box(1)\np = p | cut(box(2))\np = p | cut(box(3))\ncheckpoint("mid_batch")\np = box(1)', "strict": True}}},
+            {"jsonrpc": "2.0", "id": 28, "method": "tools/call", "params": {"name": "tx", "arguments": {"op": "restore", "name": "mid_batch"}}},
             # Private-only helper with out must refuse writing empty GLB
             {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "_tool = box(1)", "strict": True, "out": [str(priv_glb)]}}},
             # Failed file write (non-existent parent dir) must roll back BOTH part AND checkpoint("write_leak")!
@@ -103,13 +106,15 @@ def main() -> int:
             {"jsonrpc": "2.0", "id": 17, "method": "tools/call", "params": {"name": "inspect", "arguments": {}}},
             {"jsonrpc": "2.0", "id": 18, "method": "tools/call", "params": {"name": "tx", "arguments": {"op": "undo"}}},
             {"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {"name": "inspect", "arguments": {}}},
-            # Real approximate boolean isolation + bare expression propagation + units("mm") scaling!
+            # Real approximate boolean isolation + bare expression + coalesced batch tool propagation + units("mm") scaling!
             {"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "p_approx = box(2) | add(box(1), at=(1.4999999, 0, 0))", "strict": True}}},
-            {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "p_approx = box(2) | add(box(1), at=(1.4999999, 0, 0))", "strict": False}}},
+            {"jsonrpc": "2.0", "id": 21, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "p_approx = box(2) | add(box(1), at=(1.4999999, 0, 0))\n_atool = box(2) | add(box(1), at=(1.4999999, 0, 0))", "strict": False}}},
             {"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "p_approx | move(0, 3, 0)", "strict": True}}},
+            {"jsonrpc": "2.0", "id": 29, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": "pb = box(6)\npb = pb | cut(_atool)\npb = pb | cut(box(0.5, at=(-2, 0, 0)))", "strict": True}}},
             {"jsonrpc": "2.0", "id": 23, "method": "tools/call", "params": {"name": "eval", "arguments": {"code": 'units("mm")\nq = box(120, 80, 10)', "strict": True}}},
             {"jsonrpc": "2.0", "id": 24, "method": "tools/call", "params": {"name": "export", "arguments": {"path": str(p_glb), "part": "p_approx"}}},
             {"jsonrpc": "2.0", "id": 25, "method": "tools/call", "params": {"name": "export", "arguments": {"path": str(bare_glb), "part": "part"}}},
+            {"jsonrpc": "2.0", "id": 30, "method": "tools/call", "params": {"name": "export", "arguments": {"path": str(batch_approx_glb), "part": "pb"}}},
             {"jsonrpc": "2.0", "id": 26, "method": "tools/call", "params": {"name": "export", "arguments": {"path": str(q_glb), "part": "q"}}},
         ]
         r = run_cli(["mcp"], stdin_data="\n".join(json.dumps(x) for x in reqs) + "\n")
@@ -122,6 +127,7 @@ def main() -> int:
         assert resps[6]["result"]["isError"] is True and not ovf_png.exists()
         assert len(json.loads(resps[7]["result"]["content"][0]["text"])["parts"]) == 0
         assert resps[8]["result"]["isError"] is True and resps[9]["result"]["isError"] is True
+        assert resps[27]["result"]["isError"] is True and resps[28]["result"]["isError"] is True
         assert resps[10]["result"]["isError"] is True and not priv_glb.exists()
         assert resps[11]["result"]["isError"] is True and resps[12]["result"]["isError"] is True
         assert [x["name"] for x in json.loads(resps[17]["result"]["content"][0]["text"])["parts"]] == ["p"]
@@ -130,12 +136,13 @@ def main() -> int:
         assert resps[21]["result"]["isError"] is False
         assert resps[24]["result"]["isError"] is False and glb_json(p_glb)["asset"]["extras"]["boolean_approximate"] is True
         assert resps[25]["result"]["isError"] is False and glb_json(bare_glb)["asset"]["extras"]["boolean_approximate"] is True
+        assert resps[30]["result"]["isError"] is False and glb_json(batch_approx_glb)["asset"]["extras"]["boolean_approximate"] is True
         assert resps[26]["result"]["isError"] is False
         qj = glb_json(q_glb)
         assert qj["asset"]["extras"]["boolean_approximate"] is False
         pos_acc = qj["accessors"][qj["meshes"][0]["primitives"][0]["attributes"]["POSITION"]]
         assert abs((pos_acc["max"][0] - pos_acc["min"][0]) - 0.12) < 1e-5
-        print("[PASS] stdio MCP e2e: init, 4 tools, checkpoint/write-fail non-leak, view/size rejection, empty-scene guard, double-undo parity, real approximate bare-expr propagation & isolation, units(mm) GLB")
+        print("[PASS] stdio MCP e2e: init, 4 tools, checkpoint/write-fail non-leak, view/size rejection, empty-scene & batch-empty guards, double-undo parity, real approximate bare-expr & batch-tool propagation + isolation, units(mm) GLB")
 
         # 4. External Pion workspace consuming geom/inspect/export/preview via [workspace.dependencies]
         ext = tmp / "ext_consumer"

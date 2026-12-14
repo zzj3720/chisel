@@ -35,10 +35,13 @@ fn validate_export_path(path : String) -> Result[Unit, String] {
 }
 
 fn scene_has_nonempty_mesh(sc : geom::Scene) -> Bool {
+  let mut visible_count = 0
   for i in 0..<sc.parts.length() {
-    if sc.parts[i].visible && sc.parts[i].mesh.tri_count() > 0 { return true }
+    if !sc.parts[i].visible { continue }
+    if sc.parts[i].mesh.tri_count() == 0 { return false }
+    visible_count = visible_count + 1
   }
-  false
+  visible_count > 0
 }
 
 pub fn write_scene_export(

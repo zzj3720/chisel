@@ -383,14 +383,32 @@ def main() -> int:
     rss_s = measure_rss_mb([str(args.sculta), "eval", "--strict", "--out", str(args.out_dir / "rss_s.glb"), str(flange_s)])
     eval_only_c = run_chisel(args.chisel, flange_c, None, None, args.reps, target_part="p")
     eval_only_s = run_sculta(args.sculta, flange_s, None, None, args.reps, target_part="p")
-    png_c = run_chisel(args.chisel, flange_c, None, args.out_dir / "flange_chisel_quad.png", args.reps, "512x512", target_part="p")
-    png_s = run_sculta(args.sculta, flange_s, None, args.out_dir / "flange_sculta_quad.png", args.reps, target_part="p")
+    flange_c_png = args.out_dir / "flange_chisel_quad.png"
+    flange_s_png = args.out_dir / "flange_sculta_quad.png"
+    for p_old in (flange_c_png, flange_s_png):
+        if p_old.is_file(): p_old.unlink()
+    png_c = run_chisel(args.chisel, flange_c, None, flange_c_png, args.reps, "512x512", target_part="p")
+    png_s = run_sculta(args.sculta, flange_s, None, flange_s_png, args.reps, target_part="p")
+    if not (png_c["ok"] and flange_c_png.is_file() and flange_c_png.stat().st_size > 500):
+        failures += 1
+    if not (png_s["ok"] and flange_s_png.is_file() and flange_s_png.stat().st_size > 500):
+        failures += 1
     png_delta_c = max(0.0, png_c["wall_ms"] - eval_only_c["wall_ms"])
     png_delta_s = max(0.0, png_s["wall_ms"] - eval_only_s["wall_ms"])
-    # Also render quad PNGs for pipe_tee, beveled_enclosure, hex_nut for visual comparison!
+    # Also render quad PNGs for pipe_tee, beveled_enclosure, hex_nut and strictly verify every output!
+    extra_previews = []
     for qname in ("pipe_tee", "beveled_enclosure", "hex_nut"):
-        run_chisel(args.chisel, args.out_dir / f"{qname}.chisel", None, args.out_dir / f"{qname}_chisel_quad.png", 1, "512x512", target_part="p")
-        run_sculta(args.sculta, args.out_dir / f"{qname}.sculta", None, args.out_dir / f"{qname}_sculta_quad.png", 1, target_part="p")
+        cp = args.out_dir / f"{qname}_chisel_quad.png"
+        sp = args.out_dir / f"{qname}_sculta_quad.png"
+        if cp.is_file(): cp.unlink()
+        if sp.is_file(): sp.unlink()
+        rc_q = run_chisel(args.chisel, args.out_dir / f"{qname}.chisel", None, cp, 1, "512x512", target_part="p")
+        rs_q = run_sculta(args.sculta, args.out_dir / f"{qname}.sculta", None, sp, 1, target_part="p")
+        ok_c = bool(rc_q["ok"]) and cp.is_file() and cp.stat().st_size > 500
+        ok_s = bool(rs_q["ok"]) and sp.is_file() and sp.stat().st_size > 500
+        if not ok_c or not ok_s:
+            failures += 1
+        extra_previews.append({"task": qname, "chisel_ok": ok_c, "sculta_ok": ok_s, "chisel_bytes": cp.stat().st_size if cp.is_file() else 0, "sculta_bytes": sp.stat().st_size if sp.is_file() else 0})
 
     report["rss_mb"] = {"chisel": rss_c, "sculta": rss_s}
     report["quad_preview"] = {
@@ -400,6 +418,7 @@ def main() -> int:
         "sculta_eval_only_ms": eval_only_s["wall_ms"],
         "chisel_png_delta_ms": png_delta_c,
         "sculta_png_delta_ms": png_delta_s,
+        "extra": extra_previews,
     }
     print(f"\nPeak RSS (flange_plate + GLB): Chisel = {rss_c:.2f} MB | Sculta = {rss_s:.2f} MB")
     print(
@@ -424,7 +443,6 @@ def main() -> int:
     ]
     if not csg_dir.is_dir():
         print(f"ERROR: missing Sculta CSG benchmark directory: {csg_dir}", file=sys.stderr)
-        failures += len(expected_stress)
     for name, tpart in expected_stress:
         sc_file = csg_dir / f"{name}.sculta"
         if not sc_file.is_file():
